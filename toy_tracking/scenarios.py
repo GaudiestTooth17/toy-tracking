@@ -1,0 +1,93 @@
+"""Reusable environment modifications and a simulation builder."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from .agent import AStarAgent, Heading, PowerConfig, plan_path
+from .assumptions import AssumptionTracker, default_tracker
+from .environment import AGENT_SIZE, Cell, Environment
+from .simulation import Simulation, default_agents
+
+
+def random_walls(
+    env: Environment,
+    rng: np.random.Generator,
+    count: int,
+    max_length: int = 8,
+) -> list[str]:
+    """Add ``count`` random 1-thick wall segments, never covering a spawn or
+    goal cell. Returns a description of each segment."""
+    protected = env.grid == Cell.GOAL
+    for s in env.spawns:
+        protected[s.y : s.y + AGENT_SIZE, s.x : s.x + AGENT_SIZE] = True
+
+    added = []
+    for _ in range(count):
+        length = int(rng.integers(2, max_length + 1))
+        horizontal = bool(rng.integers(2))
+        w, h = (length, 1) if horizontal else (1, length)
+        x = int(rng.integers(0, env.width - w + 1))
+        y = int(rng.integers(0, env.height - h + 1))
+        mask = ~protected[y : y + h, x : x + w]
+        env.region(x, y, w, h)[mask] = Cell.WALL
+        env.version += 1
+        added.append(f"wall {w}x{h} at ({x}, {y})")
+    return added
+
+
+def block_planned_path(sim: Simulation, steps_ahead: int = 8, agent_index: int = 0) -> str:
+    """Drop an agent-sized wall block onto the agent's planned path, at least
+    ``steps_ahead`` actions ahead and clear of the agent's body and the goal."""
+    agent = sim.agents[agent_index]
+    path = agent.planned_path
+    if not path and isinstance(agent, AStarAgent):
+        planned = plan_path(agent.belief, agent.pose, agent.power_config, agent.size)
+        path = planned[1] if planned else []
+
+    s = agent.size
+    env = sim.environment
+    for pose in path[steps_ahead:]:
+        overlaps_agent = abs(pose.x - agent.pose.x) < s and abs(pose.y - agent.pose.y) < s
+        if overlaps_agent or env.overlaps_goal(pose.x, pose.y, s):
+            continue
+        env.add_wall(pose.x, pose.y, s, s)
+        return f"blocked path at ({pose.x}, {pose.y})"
+    return "no path to block"
+
+
+@dataclass
+class ScenarioConfig:
+    map_path: str | Path
+    power: PowerConfig = PowerConfig()
+    heading: Heading = Heading.EAST
+    sensor_range: int = 1
+    random_walls: int = 0
+    block_at: int | None = None
+    max_ticks: int = 10_000
+
+
+def build_simulation(
+    config: ScenarioConfig,
+    rng: np.random.Generator | None = None,
+    tracker: AssumptionTracker | None = None,
+) -> Simulation:
+    """Load a map and apply the configured modifications to the true world.
+    The agent's belief is always the unmodified original map."""
+    rng = rng if rng is not None else np.random.default_rng()
+    original = Environment.from_bmp(config.map_path)
+    agents = default_agents(original, config.power, config.heading, config.sensor_range)
+    sim = Simulation(
+        original,
+        agents=agents,
+        tracker=tracker or default_tracker(),
+        max_ticks=config.max_ticks,
+    )
+    for desc in random_walls(sim.environment, rng, config.random_walls):
+        sim.change_log.append(f"setup: {desc}")
+    if config.block_at is not None:
+        sim.schedule(config.block_at, block_planned_path, "block planned path")
+    return sim
