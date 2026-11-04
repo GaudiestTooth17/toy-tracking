@@ -29,6 +29,7 @@ Do not implement these, but leave the architecture open for them:
 
 # Clarifications
 - Agent knowledge (revised): the agent starts knowing only the grid size and its own footprint, and doesn't know where the goal is. The modified environment is ground truth. While searching, it tries to observe as much of the environment as possible. Once it sees the goal, it uses A* to plan a path there and replans when new observations block that path.
+- Rechecking: cells the agent has already seen gain exploration value again as time passes since it last saw them, and nearby cells are preferred over distant ones (by the power needed to reach a viewpoint). That way the agent rechecks old cells, and cells along the way, in case the world has changed. Unseen cells always have the highest value, so once a recheck reveals a way into unexplored space, the agent goes there.
 - Actions (revised): an action is a movement (forward, turn left, turn right, wait) combined with a look direction (up, down, left, right). Each tick the movement happens first, then the agent sees everything in a straight line in the look direction: one ray per row or column of its 4-wide body, each stopping at the first wall. The agent can't see through walls, and looking costs no power.
 - Viewer (revised): the left pane shows what the agent believes the environment is, with unobserved cells in dark purple. The right pane shows the modified environment.
 - Visualizer: use the `arcade` library.

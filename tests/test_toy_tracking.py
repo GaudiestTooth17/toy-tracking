@@ -243,13 +243,17 @@ def test_look_gains_match_brute_force():
     rng = np.random.default_rng(0)
     grid = rng.choice([Cell.EMPTY, Cell.WALL, Cell.UNKNOWN], size=(12, 15), p=[0.5, 0.15, 0.35])
     belief = Environment(grid)
-    gains = look_gains(belief, 4)
+    values = rng.random(grid.shape)
+    gains = look_gains(belief, 4, values)
 
     def ray(x, y, d):
+        # Sum values along the ray up to and including the first wall.
         dx, dy = d.delta
-        n = 0
-        while belief.in_bounds(x, y) and belief.grid[y, x] != Cell.WALL:
-            n += belief.grid[y, x] == Cell.UNKNOWN
+        n = 0.0
+        while belief.in_bounds(x, y):
+            n += values[y, x]
+            if belief.grid[y, x] == Cell.WALL:
+                break
             x, y = x + dx, y + dy
         return n
 
@@ -262,7 +266,13 @@ def test_look_gains_match_brute_force():
                 Heading.NORTH: [(x + i, y - 1) for i in range(4)],
             }
             for d, cells in starts.items():
-                assert gains[d, y, x] == sum(ray(cx, cy, d) for cx, cy in cells), (d, x, y)
+                expected = sum(ray(cx, cy, d) for cx, cy in cells)
+                assert gains[d, y, x] == pytest.approx(expected), (d, x, y)
+
+    # Default values count unknown cells only.
+    unknown = look_gains(belief, 4)
+    weighted = look_gains(belief, 4, (grid == Cell.UNKNOWN).astype(float))
+    assert np.array_equal(unknown, weighted)
 
 
 def test_explorer_searches_then_goes_to_goal():
@@ -279,9 +289,9 @@ def test_explorer_searches_then_goes_to_goal():
     assert agent.stats.bumps == 0
 
 
-def test_explorer_stuck_when_goal_unreachable():
+def test_explorer_stuck_when_goal_unreachable_without_rechecking():
     env = make_env(walls=[(10, 0, 1, 10)])
-    sim = Simulation(env)
+    sim = Simulation(env, agents=default_agents(env, stale_weight=0.0))
     result = sim.run()
     agent = sim.agents[0]
     assert agent.status is AgentStatus.STUCK
@@ -291,6 +301,48 @@ def test_explorer_stuck_when_goal_unreachable():
     assert (agent.belief.region(0, 0, 10, 10) != Cell.UNKNOWN).all()
     assert (agent.belief.region(11, 0, 9, 10) == Cell.UNKNOWN).all()
     assert result.agents[0].observed_fraction < 0.6
+
+
+def test_explorer_keeps_rechecking_when_goal_unreachable():
+    env = make_env(walls=[(10, 0, 1, 10)])
+    sim = Simulation(env, agents=default_agents(env, PowerConfig(capacity=300)))
+    sim.run()
+    agent = sim.agents[0]
+    assert agent.status is AgentStatus.OUT_OF_POWER
+    assert (agent.belief.region(11, 0, 9, 10) == Cell.UNKNOWN).all()
+
+
+def test_rechecks_stale_wall_and_finds_new_hole():
+    # Only route to the goal is closed; the agent sees the wall, then a hole
+    # opens in a part of the wall it has already seen.
+    env = make_env(width=40, height=20, spawn=(2, 8), goal=(33, 8), walls=[(20, 0, 2, 20)])
+    sim = Simulation(env, max_ticks=2000)
+    agent = sim.agents[0]
+    for _ in range(100):
+        sim.step()
+    assert (agent.belief.region(20, 8, 1, 6) == Cell.WALL).all()
+    sim.environment.clear(20, 8, 2, 6)
+    sim.run()
+    assert agent.status is AgentStatus.REACHED_GOAL
+    assert agent.stats.goal_seen_tick > 100
+
+
+def test_cell_values_prefer_unseen_then_oldest():
+    env = make_env()
+    agent = default_agents(env, stale_weight=0.1, stale_time=10)[0]
+    agent.last_seen[:] = -1
+    agent.last_seen[0, 0] = 0
+    agent.last_seen[0, 1] = 95
+    agent.last_seen[0, 2] = 100
+    agent.stats.ticks = 100
+    v = agent.cell_values()
+    assert v[5, 5] == 1.0
+    assert v[0, 2] == 0.0
+    assert 0 < v[0, 1] < v[0, 0] < 0.1
+    assert v[0, 0] == pytest.approx(0.1, rel=1e-3)
+    staleness = agent.staleness()
+    assert staleness[5, 5] == 1.0 and staleness[0, 2] == 0.0
+    assert np.allclose(v[0, :3], 0.1 * staleness[0, :3])
 
 
 def test_replans_when_path_blocked_after_goal_seen():

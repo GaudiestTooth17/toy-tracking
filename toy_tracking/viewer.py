@@ -28,7 +28,7 @@ from PIL import Image
 
 from .agent import Agent, Heading
 from .editing import WallBrush
-from .environment import Cell, Environment
+from .environment import PALETTE, Cell, Environment
 from .simulation import Simulation
 
 SPEEDS = [1, 2, 5, 10, 20, 30, 60, 120, 240, 480]
@@ -48,6 +48,9 @@ AGENT_COLOR = (40, 110, 255)
 PATH_COLOR = (255, 150, 0)
 SENSOR_COLOR = (255, 220, 0)
 FOV_COLOR = (255, 220, 0, 90)
+# Seen cells in the belief pane fade this far towards the unknown colour as
+# they go stale, so they stay distinguishable from cells never seen.
+MAX_STALE_FADE = 0.7
 
 
 class SimulationViewer(arcade.Window):
@@ -166,11 +169,24 @@ class SimulationViewer(arcade.Window):
         agent0 = sim.agents[0] if sim.agents else None
         left_env = sim.original
         left_title = "Original environment"
+        staleness = None
         if self.show_belief and getattr(agent0, "belief", None) is not None:
             left_env = agent0.belief
             left_title = f"What {agent0.name} believes"
+            if hasattr(agent0, "staleness"):
+                staleness = agent0.staleness()
+                left_title += " (faded = not seen recently)"
 
-        self._draw_grid("left", 0, left_env, reference=None, spawns=left_env is sim.original)
+        self._draw_grid(
+            "left",
+            0,
+            left_env,
+            reference=None,
+            spawns=left_env is sim.original,
+            staleness=staleness,
+            # Staleness changes every tick even when the belief doesn't.
+            extra_state=sim.tick if staleness is not None else None,
+        )
         self._draw_grid("right", 1, sim.environment, reference=sim.original, spawns=False)
         for pane, title in ((0, left_title), (1, "Modified environment (truth)")):
             self._label(
@@ -192,12 +208,20 @@ class SimulationViewer(arcade.Window):
         env: Environment,
         reference: Environment | None,
         spawns: bool,
+        staleness: np.ndarray | None = None,
+        extra_state: object = None,
     ) -> None:
-        state = (id(env), env.version, None if reference is None else reference.version)
+        state = (
+            id(env),
+            env.version,
+            None if reference is None else reference.version,
+            extra_state,
+        )
         cached = self._textures.get(key)
         if cached is None or cached[0] != state:
             texture = arcade.Texture(
-                _render(env, reference, spawns), hash=f"{key}-{id(env)}-{env.version}-{state[2]}"
+                _render(env, reference, spawns, staleness),
+                hash=f"{key}-{'-'.join(map(str, state))}",
             )
             if cached is not None:
                 try:
@@ -367,8 +391,18 @@ class SimulationViewer(arcade.Window):
         return left <= x < left + self.pane_w and bottom <= y < bottom + self.pane_h
 
 
-def _render(env: Environment, reference: Environment | None, spawns: bool) -> Image.Image:
+def _render(
+    env: Environment,
+    reference: Environment | None,
+    spawns: bool,
+    staleness: np.ndarray | None = None,
+) -> Image.Image:
     rgb = np.array(env.to_image(include_spawns=spawns))
+    if staleness is not None:
+        seen = env.grid != Cell.UNKNOWN
+        fade = (np.clip(staleness, 0, 1) * MAX_STALE_FADE)[seen][:, None]
+        unknown = np.array(PALETTE[Cell.UNKNOWN], dtype=np.float64)
+        rgb[seen] = (rgb[seen] * (1 - fade) + unknown * fade).round().astype(np.uint8)
     if reference is not None and reference.grid.shape == env.grid.shape:
         rgb[(env.grid == Cell.WALL) & (reference.grid != Cell.WALL)] = ADDED_WALL
         rgb[(env.grid != Cell.WALL) & (reference.grid == Cell.WALL)] = REMOVED_WALL

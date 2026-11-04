@@ -176,13 +176,23 @@ class Mode(Enum):
 class ExplorerAgent(Agent):
     """Starts knowing nothing but the grid size and its own footprint.
 
-    * EXPLORE: moves only through cells it knows are empty, heading for the
-      pose with the best ratio of observable unknown cells to power cost, and
-      each tick looks in whichever direction reveals the most unknown cells.
-    * GO_TO_GOAL: as soon as any goal cell has been seen, plans A* to it,
-      treating unknown cells as passable. It always looks where it is heading
-      and never steps into an unknown cell without looking at it first, then
-      replans if what it sees blocks the path.
+    Every belief cell has an *exploration value*: 1 for a cell never seen,
+    and for a seen cell a value that grows with the time since it was last
+    seen, ``stale_weight * (1 - exp(-age / stale_time))``. Because
+    ``stale_weight`` is well below 1, unseen cells always dominate, but once
+    nothing unseen is in sight the agent goes back to recheck the cells it
+    saw longest ago (the world may have changed since).
+
+    * EXPLORE: moves only through cells it believes are empty, heading for
+      the pose with the best ratio of observable value to power cost, and
+      each tick looks in whichever direction observes the most value, so it
+      rechecks cells on the way.
+    * GO_TO_GOAL: once a goal cell has been seen, plans A* to it, treating
+      unseen cells as passable. It always looks where it is heading, never
+      steps into an unseen cell without looking at it first, and replans if
+      what it sees blocks the path. If its belief says the goal can't be
+      reached, it goes back to exploring (and rechecking) and retries A*
+      whenever its belief changes.
     """
 
     def __init__(
@@ -193,17 +203,25 @@ class ExplorerAgent(Agent):
         power_config: PowerConfig | None = None,
         name: str = "explorer",
         cost_offset: float = 5.0,
+        stale_weight: float = 0.05,
+        stale_time: float = 200.0,
     ):
         super().__init__(pose, power_config, name)
         self.belief = Environment(np.full((height, width), Cell.UNKNOWN, dtype=np.uint8))
         self.belief.clear(pose.x, pose.y, self.size, self.size)
+        # Tick each cell was last observed; -1 for never.
+        self.last_seen = np.full((height, width), -1, dtype=np.int64)
+        self.last_seen[pose.y : pose.y + self.size, pose.x : pose.x + self.size] = 0
         self.mode = Mode.EXPLORE
         # Added to path cost when scoring exploration targets, so a nearby
         # small gain doesn't always beat a slightly further large one.
         self.cost_offset = cost_offset
+        self.stale_weight = stale_weight
+        self.stale_time = stale_time
         self.plan: deque[Move] = deque()
         self._path: deque[Pose] = deque()
         self.target: Pose | None = None
+        self._target_gain = 0.0
         self.needs_replan = True
 
     @property
@@ -220,18 +238,46 @@ class ExplorerAgent(Agent):
             return frozenset({Cell.WALL, Cell.UNKNOWN})
         return frozenset({Cell.WALL})
 
+    def staleness(self) -> np.ndarray:
+        """How out of date each cell is: 0 if seen this tick, rising towards 1
+        as ``1 - exp(-age / stale_time)``; 1 if never seen."""
+        unseen = self.last_seen < 0
+        result = np.ones(self.last_seen.shape)
+        if self.stale_time > 0:
+            age = self.stats.ticks - self.last_seen[~unseen]
+            result[~unseen] = -np.expm1(-age / self.stale_time)
+        return result
+
+    def cell_values(self) -> np.ndarray:
+        """Exploration value of every cell: 1 if never seen, otherwise
+        rising from 0 towards ``stale_weight`` with time since last seen."""
+        values = self.stale_weight * self.staleness()
+        values[self.last_seen < 0] = 1.0
+        return values
+
+    def gains(self) -> np.ndarray:
+        return look_gains(self.belief, self.size, self.cell_values())
+
     # ---------------------------------------------------------------- decide
     def decide(self) -> Action:
-        gains = look_gains(self.belief, self.size) if self.mode is Mode.EXPLORE else None
+        p = self.pose
+        # Standing somewhere is as good as observing it.
+        self.last_seen[p.y : p.y + self.size, p.x : p.x + self.size] = self.stats.ticks
+
+        gains = self.gains() if self.mode is Mode.EXPLORE else None
         if (
             self.needs_replan
             or not self.path_valid()
             or (gains is not None and self._target_exhausted(gains))
         ):
             self.replan(gains)
+            if self.mode is Mode.GO_TO_GOAL:
+                gains = None
+            elif gains is None:
+                gains = self.gains()
 
         if not self.plan:
-            if gains is not None and gains[:, self.pose.y, self.pose.x].max() > 0:
+            if gains is not None and gains[:, p.y, p.x].max() > 0:
                 # The best place to look from is right here.
                 return self._act(Move.WAIT, gains)
             self.status = AgentStatus.STUCK
@@ -260,28 +306,36 @@ class ExplorerAgent(Agent):
         return bool((self.belief.region(x, y, w, h) == Cell.UNKNOWN).any())
 
     def _target_exhausted(self, gains: np.ndarray) -> bool:
+        """The target is no longer worth going to once looking on the way
+        has collected at least half of what made it attractive."""
         t = self.target
-        return t is None or gains[:, t.y, t.x].max() == 0
+        if t is None:
+            return True
+        current = gains[:, t.y, t.x].max()
+        return current <= 0 or current < 0.5 * self._target_gain
 
     # --------------------------------------------------------------- planning
     def replan(self, gains: np.ndarray | None = None) -> None:
         self.stats.replans += 1
         self.needs_replan = False
-        if self.mode is Mode.GO_TO_GOAL:
+        result = None
+        if (self.belief.grid == Cell.GOAL).any():
+            self.mode = Mode.GO_TO_GOAL
             result = plan_path(
                 self.belief, self.pose, self.power_config, self.size, self.blocking
             )
-        else:
+        if result is None:
+            # No goal seen yet, or the belief says it can't be reached.
+            self.mode = Mode.EXPLORE
             if gains is None:
-                gains = look_gains(self.belief, self.size)
+                gains = self.gains()
+            best = gains.max(axis=0)
             result = plan_exploration(
-                self.belief,
-                self.pose,
-                self.power_config,
-                gains.max(axis=0),
-                self.size,
-                self.cost_offset,
+                self.belief, self.pose, self.power_config, best, self.size, self.cost_offset
             )
+            if result is not None:
+                target = result[1][-1] if result[1] else self.pose
+                self._target_gain = float(best[target.y, target.x])
         if result is None:
             self.plan, self._path, self.target = deque(), deque(), None
         else:
@@ -302,16 +356,17 @@ class ExplorerAgent(Agent):
         super().observe(observation)
         if not len(observation):
             return
+        self.last_seen[observation.ys, observation.xs] = self.stats.ticks
         believed = self.belief.grid[observation.ys, observation.xs]
         if np.array_equal(believed, observation.values):
             return
         self.belief.set_cells(observation.xs, observation.ys, observation.values)
-        if (observation.values == Cell.GOAL).any():
-            if self.stats.goal_seen_tick is None:
-                self.stats.goal_seen_tick = self.stats.ticks
-            if self.mode is Mode.EXPLORE:
-                self.mode = Mode.GO_TO_GOAL
-                self.needs_replan = True
+        if (observation.values == Cell.GOAL).any() and self.stats.goal_seen_tick is None:
+            self.stats.goal_seen_tick = self.stats.ticks
+        if (self.belief.grid == Cell.GOAL).any() and self.mode is Mode.EXPLORE:
+            # New information may have opened a way to a known goal.
+            self.mode = Mode.GO_TO_GOAL
+            self.needs_replan = True
         if not self.path_valid():
             self.needs_replan = True
 
@@ -375,8 +430,8 @@ def plan_exploration(
     cost_offset: float = 5.0,
 ) -> tuple[list[Move], list[Pose]] | None:
     """Dijkstra over known-empty poses, choosing the one that maximises
-    ``gain / (cost + cost_offset)`` where ``gain[y, x]`` is the number of
-    unknown cells observable from that position.
+    ``gain / (cost + cost_offset)`` where ``gain[y, x]`` is the exploration
+    value observable from that position (see :func:`look_gains`).
 
     Returns the moves to reach it (possibly none, if the best spot is where
     the agent stands), or ``None`` if no reachable pose can observe anything.
@@ -412,28 +467,33 @@ def plan_exploration(
     return _reconstruct(parent, start, best_pose)
 
 
-def look_gains(belief: Environment, size: int = AGENT_SIZE) -> np.ndarray:
-    """``gains[direction, y, x]``: how many unknown cells a body at top-left
-    ``(x, y)`` could see by looking in ``direction``.
+def look_gains(
+    belief: Environment, size: int = AGENT_SIZE, values: np.ndarray | None = None
+) -> np.ndarray:
+    """``gains[direction, y, x]``: total exploration value a body at top-left
+    ``(x, y)`` could observe by looking in ``direction``.
 
-    Each ray counts unknown cells until the first *known* wall, so it is an
-    optimistic estimate (an unknown cell may turn out to be a wall).
+    ``values[y, x]`` is the value of observing each cell (default: 1 for
+    unknown cells, 0 otherwise). Each ray sums values up to and including the
+    first *known* wall, so it is an optimistic estimate (an unknown cell may
+    turn out to be a wall).
     """
     grid = belief.grid
     h, w = grid.shape
-    unknown = grid == Cell.UNKNOWN
+    if values is None:
+        values = (grid == Cell.UNKNOWN).astype(np.float64)
     wall = grid == Cell.WALL
     # ray[y, x] for rays travelling east, starting at (x, y); padded with a
     # zero column at x = w for rays that start off the grid.
-    east = _ray_counts(unknown, wall)
-    west = _ray_counts(unknown[:, ::-1], wall[:, ::-1])[:, ::-1]
-    south = _ray_counts(unknown.T, wall.T).T
-    north = _ray_counts(unknown[::-1].T, wall[::-1].T).T[::-1]
+    east = _ray_sums(values, wall)
+    west = _ray_sums(values[:, ::-1], wall[:, ::-1])[:, ::-1]
+    south = _ray_sums(values.T, wall.T).T
+    north = _ray_sums(values[::-1].T, wall[::-1].T).T[::-1]
 
     rows, cols = h - size + 1, w - size + 1
-    gains = np.zeros((4, rows, cols), dtype=np.int64)
-    zero_col = np.zeros((h, 1), dtype=np.int64)
-    zero_row = np.zeros((1, w), dtype=np.int64)
+    gains = np.zeros((4, rows, cols))
+    zero_col = np.zeros((h, 1))
+    zero_row = np.zeros((1, w))
     east_p = np.hstack([east, zero_col])  # index x + size may equal w
     west_p = np.hstack([zero_col, west])  # index x - 1 may be -1 -> shift by 1
     south_p = np.vstack([south, zero_row])
@@ -446,17 +506,18 @@ def look_gains(belief: Environment, size: int = AGENT_SIZE) -> np.ndarray:
     return gains
 
 
-def _ray_counts(unknown: np.ndarray, wall: np.ndarray) -> np.ndarray:
-    """For rays travelling in +x from each cell: number of unknown cells from
-    that cell up to (not including) the first known wall."""
-    h, w = unknown.shape
-    # suffix[y, x] = unknown cells in [x, w)
-    suffix = np.zeros((h, w + 1), dtype=np.int64)
-    suffix[:, :w] = np.cumsum(unknown[:, ::-1], axis=1)[:, ::-1]
+def _ray_sums(values: np.ndarray, wall: np.ndarray) -> np.ndarray:
+    """For rays travelling in +x from each cell: sum of ``values`` from that
+    cell up to and including the first known wall."""
+    h, w = values.shape
+    # suffix[y, x] = sum of values in [x, w); two zero columns so that
+    # next_wall + 1 is always a valid index.
+    suffix = np.zeros((h, w + 2))
+    suffix[:, :w] = np.cumsum(values[:, ::-1], axis=1)[:, ::-1]
     # next_wall[y, x] = first index >= x holding a wall (w if none)
     idx = np.where(wall, np.arange(w), w)
     next_wall = np.minimum.accumulate(idx[:, ::-1], axis=1)[:, ::-1]
-    return suffix[:, :w] - np.take_along_axis(suffix, next_wall, axis=1)
+    return suffix[:, :w] - np.take_along_axis(suffix, next_wall + 1, axis=1)
 
 
 def _search(free, start, power, is_goal, heuristic):

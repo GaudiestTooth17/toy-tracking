@@ -28,6 +28,19 @@ def _add_scenario_args(p: argparse.ArgumentParser) -> None:
         help="initial facing",
     )
     p.add_argument(
+        "--stale-weight",
+        type=float,
+        default=0.05,
+        help="max exploration value of a seen cell relative to an unseen one "
+        "(0 disables rechecking)",
+    )
+    p.add_argument(
+        "--stale-time",
+        type=float,
+        default=200.0,
+        help="ticks for a seen cell's value to reach ~63%% of --stale-weight",
+    )
+    p.add_argument(
         "--random-walls",
         type=int,
         default=0,
@@ -48,6 +61,8 @@ def _config(args: argparse.Namespace) -> ScenarioConfig:
         map_path=args.map,
         power=PowerConfig(args.capacity, args.tick_cost, args.move_cost, args.turn_cost),
         heading=Heading[args.heading.upper()],
+        stale_weight=args.stale_weight,
+        stale_time=args.stale_time,
         random_walls=args.random_walls,
         block_at=args.block_at,
         max_ticks=args.max_ticks,

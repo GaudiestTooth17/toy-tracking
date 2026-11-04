@@ -207,6 +207,8 @@ def default_agents(
     env: Environment,
     power_config: PowerConfig | None = None,
     heading: Heading = Heading.EAST,
+    stale_weight: float = 0.05,
+    stale_time: float = 200.0,
 ) -> list[Agent]:
     """One explorer per spawn. Explorers only know the grid's size."""
     if not env.spawns:
@@ -218,6 +220,8 @@ def default_agents(
             env.height,
             power_config=power_config,
             name=f"agent{i}" if len(env.spawns) > 1 else "agent",
+            stale_weight=stale_weight,
+            stale_time=stale_time,
         )
         for i, s in enumerate(env.spawns)
     ]

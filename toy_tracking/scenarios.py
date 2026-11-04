@@ -67,6 +67,8 @@ class ScenarioConfig:
     map_path: str | Path
     power: PowerConfig = PowerConfig()
     heading: Heading = Heading.EAST
+    stale_weight: float = 0.05
+    stale_time: float = 200.0
     random_walls: int = 0
     block_at: int | None = None
     max_ticks: int = 10_000
@@ -81,7 +83,9 @@ def build_simulation(
     Agents start knowing nothing about either."""
     rng = rng if rng is not None else np.random.default_rng()
     original = Environment.from_bmp(config.map_path)
-    agents = default_agents(original, config.power, config.heading)
+    agents = default_agents(
+        original, config.power, config.heading, config.stale_weight, config.stale_time
+    )
     sim = Simulation(
         original,
         agents=agents,
