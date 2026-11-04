@@ -1,17 +1,20 @@
 """Real-time arcade viewer.
 
-Left pane: the original environment (press B to show the agent's belief
-instead). Right pane: the true, modified environment, with cells that differ
-from the original highlighted. Both panes show the agent and its planned path.
+Left pane: what the agent believes the environment is; cells it has never
+observed are dark purple (press B to show the original map instead). Right
+pane: the true, modified environment, with cells that differ from the
+original highlighted. Both panes show the agent, its planned path, the
+direction it is looking (yellow edge) and what it saw this tick.
 
 Controls:
     SPACE       pause / resume
     RIGHT / .   single step (while paused)
     UP / =      faster
     DOWN / -    slower
-    B           toggle left pane: original / agent belief
+    B           toggle left pane: agent belief / original map
     R           reset
-    click       toggle a wall in the modified environment
+    drag        paint walls in the modified environment; starting on a
+                wall erases instead
     ESC         quit
 """
 
@@ -23,7 +26,8 @@ import arcade
 import numpy as np
 from PIL import Image
 
-from .agent import Agent, front_rect
+from .agent import Agent, Heading
+from .editing import WallBrush
 from .environment import Cell, Environment
 from .simulation import Simulation
 
@@ -43,6 +47,7 @@ REMOVED_WALL = (255, 190, 190)
 AGENT_COLOR = (40, 110, 255)
 PATH_COLOR = (255, 150, 0)
 SENSOR_COLOR = (255, 220, 0)
+FOV_COLOR = (255, 220, 0, 90)
 
 
 class SimulationViewer(arcade.Window):
@@ -73,10 +78,11 @@ class SimulationViewer(arcade.Window):
 
         self.paused = start_paused
         self.speed_idx = SPEEDS.index(10)
-        self.show_belief = False
+        self.show_belief = True
         self._acc = 0.0
         self._textures: dict[str, tuple[tuple, arcade.Texture]] = {}
         self._texts: dict[str, arcade.Text] = {}
+        self._brush: WallBrush | None = None
 
     # ----------------------------------------------------------------- update
     @property
@@ -99,6 +105,7 @@ class SimulationViewer(arcade.Window):
             self._acc = 0.0
 
     def reset(self) -> None:
+        self._brush = None
         self.sim = self.make_simulation()
         self._acc = 0.0
 
@@ -121,20 +128,35 @@ class SimulationViewer(arcade.Window):
             self.close()
 
     def on_mouse_press(self, x: int, y: int, button: int, modifiers: int) -> None:
-        cell = self._screen_to_cell(1, x, y)
-        if cell is None:
+        if not self._in_pane(1, x, y):
             return
-        cx, cy = cell
-        env = self.sim.environment
-        if env.get(cx, cy) == Cell.GOAL:
+        brush = WallBrush(self.sim.environment, self._is_protected)
+        if brush.begin(*self._screen_to_grid(1, x, y)):
+            self._brush = brush
+
+    def on_mouse_drag(
+        self, x: int, y: int, dx: int, dy: int, buttons: int, modifiers: int
+    ) -> None:
+        if self._brush is not None:
+            self._brush.drag_to(*self._screen_to_grid(1, x, y))
+
+    def on_mouse_release(self, x: int, y: int, button: int, modifiers: int) -> None:
+        if self._brush is None:
             return
-        for a in self.sim.agents:
-            if a.pose.x <= cx < a.pose.x + a.size and a.pose.y <= cy < a.pose.y + a.size:
-                return
-        new = Cell.EMPTY if env.get(cx, cy) == Cell.WALL else Cell.WALL
-        env.set(cx, cy, new)
-        self.sim.change_log.append(
-            f"tick {self.sim.tick}: user set ({cx}, {cy}) to {new.name.lower()}"
+        verb = "added" if self._brush.mode == Cell.WALL else "removed"
+        changed = self._brush.end()
+        self._brush = None
+        if changed:
+            self.sim.change_log.append(
+                f"tick {self.sim.tick}: user {verb} {changed} wall cell(s)"
+            )
+
+    def _is_protected(self, cx: int, cy: int) -> bool:
+        if self.sim.environment.get(cx, cy) == Cell.GOAL:
+            return True
+        return any(
+            a.pose.x <= cx < a.pose.x + a.size and a.pose.y <= cy < a.pose.y + a.size
+            for a in self.sim.agents
         )
 
     # ------------------------------------------------------------------- draw
@@ -146,9 +168,9 @@ class SimulationViewer(arcade.Window):
         left_title = "Original environment"
         if self.show_belief and getattr(agent0, "belief", None) is not None:
             left_env = agent0.belief
-            left_title = f"{agent0.name} belief"
+            left_title = f"What {agent0.name} believes"
 
-        self._draw_grid("left", 0, left_env, reference=None, spawns=True)
+        self._draw_grid("left", 0, left_env, reference=None, spawns=left_env is sim.original)
         self._draw_grid("right", 1, sim.environment, reference=sim.original, spawns=False)
         for pane, title in ((0, left_title), (1, "Modified environment (truth)")):
             self._label(
@@ -160,7 +182,7 @@ class SimulationViewer(arcade.Window):
                 13,
             )
             for agent in sim.agents:
-                self._draw_agent(pane, agent, sensor=pane == 1)
+                self._draw_agent(pane, agent)
         self._draw_hud()
 
     def _draw_grid(
@@ -190,19 +212,18 @@ class SimulationViewer(arcade.Window):
             rect.left, rect.right, rect.bottom, rect.top, MUTED, 1
         )
 
-    def _draw_agent(self, pane: int, agent: Agent, sensor: bool) -> None:
+    def _draw_agent(self, pane: int, agent: Agent) -> None:
+        obs = agent.last_observation
+        if obs is not None and len(obs):
+            for l, r, b, t in self._observation_rects(pane, obs):
+                arcade.draw_lrbt_rectangle_filled(l, r, b, t, FOV_COLOR)
+
         path = agent.planned_path
         if path:
             half = agent.size / 2
             points = [self._to_screen(pane, agent.pose.x + half, agent.pose.y + half)]
             points += [self._to_screen(pane, p.x + half, p.y + half) for p in path]
             arcade.draw_line_strip(points, PATH_COLOR, max(1, self.cell / 4))
-
-        if sensor and agent.active and getattr(agent, "sensor_range", 0) > 0:
-            fx, fy, fw, fh = front_rect(agent.pose, agent.size, agent.sensor_range)
-            l, t = self._to_screen(pane, fx, fy)
-            r, b = self._to_screen(pane, fx + fw, fy + fh)
-            arcade.draw_lrbt_rectangle_outline(l, r, b, t, SENSOR_COLOR, 1)
 
         x, y = agent.pose.x, agent.pose.y
         l, t = self._to_screen(pane, x, y)
@@ -223,6 +244,37 @@ class SimulationViewer(arcade.Window):
             (255, 255, 255),
         )
 
+        # Look direction: a yellow bar along the body edge being looked through.
+        w = max(2, self.cell / 2)
+        if agent.look is Heading.NORTH:
+            arcade.draw_lrbt_rectangle_filled(l, r, t - w, t, SENSOR_COLOR)
+        elif agent.look is Heading.SOUTH:
+            arcade.draw_lrbt_rectangle_filled(l, r, b, b + w, SENSOR_COLOR)
+        elif agent.look is Heading.EAST:
+            arcade.draw_lrbt_rectangle_filled(r - w, r, b, t, SENSOR_COLOR)
+        else:
+            arcade.draw_lrbt_rectangle_filled(l, l + w, b, t, SENSOR_COLOR)
+
+    def _observation_rects(self, pane: int, obs):
+        """Screen rectangles covering an observation, one per straight run of
+        cells (a ray is a single row or column segment)."""
+        xs, ys = obs.xs.tolist(), obs.ys.tolist()
+        runs: list[list[int]] = []  # [x0, y0, x1, y1]
+        for x, y in zip(xs, ys):
+            if runs:
+                run = runs[-1]
+                if (y == run[1] == run[3] and x in (run[0] - 1, run[2] + 1)) or (
+                    x == run[0] == run[2] and y in (run[1] - 1, run[3] + 1)
+                ):
+                    run[0], run[1] = min(run[0], x), min(run[1], y)
+                    run[2], run[3] = max(run[2], x), max(run[3], y)
+                    continue
+            runs.append([x, y, x, y])
+        for x0, y0, x1, y1 in runs:
+            l, t = self._to_screen(pane, x0, y0)
+            r, b = self._to_screen(pane, x1 + 1, y1 + 1)
+            yield l, r, b, t
+
     def _draw_hud(self) -> None:
         sim = self.sim
         x = MARGIN
@@ -237,7 +289,7 @@ class SimulationViewer(arcade.Window):
         self._label(
             "help",
             "SPACE pause   RIGHT step   UP/DOWN speed   B belief   R reset   "
-            "click: toggle wall   ESC quit",
+            "drag: paint/erase walls   ESC quit",
             x, y, MUTED, 10,
         )
         y -= LINE_H
@@ -249,11 +301,19 @@ class SimulationViewer(arcade.Window):
             y -= LINE_H
             cfg = agent.power_config
             s = agent.stats
+            state = agent.status.value
+            mode = getattr(agent, "mode", None)
+            if agent.active and mode is not None:
+                state = mode.value
+            observed = agent.observed_fraction
+            seen = "" if observed is None else f"   observed {observed:.0%}"
+            if s.goal_seen_tick is not None:
+                seen += f" (goal seen at tick {s.goal_seen_tick})"
             self._label(
                 f"agent-{agent.name}",
-                f"{agent.name}: {agent.status.value}   power {agent.power:.1f}/"
+                f"{agent.name}: {state}   power {agent.power:.1f}/"
                 f"{cfg.capacity:g}   moves {s.moves}  turns {s.turns}  "
-                f"bumps {s.bumps}  replans {s.replans}",
+                f"bumps {s.bumps}  replans {s.replans}{seen}",
                 x, y, TEXT, 11,
             )
             history = sim.tracker.history.get(agent.name, {})
@@ -295,12 +355,16 @@ class SimulationViewer(arcade.Window):
             self.pane_bottom + self.pane_h - gy * self.cell,
         )
 
-    def _screen_to_cell(self, pane: int, x: float, y: float) -> tuple[int, int] | None:
-        gx = int((x - self.pane_left[pane]) // self.cell)
-        gy = int((self.pane_bottom + self.pane_h - y) // self.cell)
-        if self.sim.environment.in_bounds(gx, gy) and x >= self.pane_left[pane]:
-            return gx, gy
-        return None
+    def _screen_to_grid(self, pane: int, x: float, y: float) -> tuple[int, int]:
+        """Screen coordinates to a grid cell, which may lie outside the grid."""
+        return (
+            int((x - self.pane_left[pane]) // self.cell),
+            int((self.pane_bottom + self.pane_h - y) // self.cell),
+        )
+
+    def _in_pane(self, pane: int, x: float, y: float) -> bool:
+        left, bottom = self.pane_left[pane], self.pane_bottom
+        return left <= x < left + self.pane_w and bottom <= y < bottom + self.pane_h
 
 
 def _render(env: Environment, reference: Environment | None, spawns: bool) -> Image.Image:

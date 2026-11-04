@@ -13,7 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from .agent import Agent
-from .environment import Environment
+from .environment import Cell, Environment
 
 AssumptionFn = Callable[[Agent, Environment], float]
 
@@ -121,12 +121,14 @@ def has_power_for_plan(agent: Agent, env: Environment) -> float:
 
 
 def belief_matches_world(agent: Agent, env: Environment) -> float:
-    """1 if the agent's belief equals the real world, falling towards 0 as the
-    number of mismatched cells approaches the agent's body area (16 cells)."""
+    """1 if every cell the agent has observed still matches the real world,
+    falling towards 0 as the number of stale cells approaches the agent's body
+    area (16 cells). Unobserved cells don't count."""
     belief = getattr(agent, "belief", None)
     if belief is None:
         return 1.0
-    mismatched = int((belief.grid != env.grid).sum())
+    known = belief.grid != Cell.UNKNOWN
+    mismatched = int((known & (belief.grid != env.grid)).sum())
     return max(0.0, 1.0 - mismatched / (agent.size * agent.size))
 
 

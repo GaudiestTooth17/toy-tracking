@@ -28,7 +28,9 @@ Do not implement these, but leave the architecture open for them:
 
 
 # Clarifications
-- Agent knowledge: the agent plans A* on the original environment (its belief). The modified environment is ground truth. When the agent observes that the world differs from its belief (e.g. its next move is blocked), it updates its belief and replans.
+- Agent knowledge (revised): the agent starts knowing only the grid size and its own footprint, and doesn't know where the goal is. The modified environment is ground truth. While searching, it tries to observe as much of the environment as possible. Once it sees the goal, it uses A* to plan a path there and replans when new observations block that path.
+- Actions (revised): an action is a movement (forward, turn left, turn right, wait) combined with a look direction (up, down, left, right). Each tick the movement happens first, then the agent sees everything in a straight line in the look direction: one ray per row or column of its 4-wide body, each stopping at the first wall. The agent can't see through walls, and looking costs no power.
+- Viewer (revised): the left pane shows what the agent believes the environment is, with unobserved cells in dark purple. The right pane shows the modified environment.
 - Visualizer: use the `arcade` library.
 - A* cost: optimize total power. The search state is (x, y, heading); cost = move cost + turn cost (+ per-tick cost per action).
-- Movement: actions are move forward 1 cell, turn left 90°, or turn right 90°. Each takes one tick. The goal is reached when the agent's 4x4 body overlaps any goal pixel.
+- Movement: move forward 1 cell, turn left 90°, turn right 90°, or wait. Each takes one tick. The goal is reached when the agent's 4x4 body overlaps any goal pixel.

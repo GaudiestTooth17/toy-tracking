@@ -5,18 +5,22 @@ import pytest
 from PIL import Image
 
 from toy_tracking import (
-    Action,
+    Move,
     AgentStatus,
     AssumptionTracker,
     Cell,
     Environment,
     Heading,
+    Mode,
     Pose,
     PowerConfig,
     ScenarioConfig,
     Simulation,
     build_simulation,
     default_agents,
+    default_tracker,
+    look,
+    look_gains,
     plan_path,
     run_batch,
     write_csv,
@@ -110,7 +114,7 @@ def test_distance_transform_exact():
 def test_straight_path_has_no_turns():
     env = make_env()
     actions, poses = plan_path(env, Pose(1, 3, Heading.EAST), PowerConfig())
-    assert set(actions) == {Action.FORWARD}
+    assert set(actions) == {Move.FORWARD}
     assert env.overlaps_goal(poses[-1].x, poses[-1].y)
 
 
@@ -118,8 +122,8 @@ def test_planner_turns_when_facing_away():
     env = make_env()
     actions, _ = plan_path(env, Pose(1, 3, Heading.WEST), PowerConfig())
     assert actions[:2] in (
-        [Action.TURN_LEFT, Action.TURN_LEFT],
-        [Action.TURN_RIGHT, Action.TURN_RIGHT],
+        [Move.TURN_LEFT, Move.TURN_LEFT],
+        [Move.TURN_RIGHT, Move.TURN_RIGHT],
     )
 
 
@@ -136,7 +140,7 @@ def _uniform_cost(env, start, cfg):
             return g
         if g > best[pose]:
             continue
-        for action in (Action.FORWARD, Action.TURN_LEFT, Action.TURN_RIGHT):
+        for action in (Move.FORWARD, Move.TURN_LEFT, Move.TURN_RIGHT):
             nxt = pose.apply(action)
             if 0 <= nxt.y < free.shape[0] and 0 <= nxt.x < free.shape[1] and free[nxt.y, nxt.x]:
                 ng = g + cfg.action_cost(action)
@@ -185,7 +189,12 @@ def test_reaches_goal_and_never_enters_walls(name):
     agent = sim.agents[0]
     while sim.step():
         assert env.footprint_free(agent.pose.x, agent.pose.y)
+        # It only ever stands on cells it has observed.
+        body = agent.belief.region(agent.pose.x, agent.pose.y, 4, 4)
+        assert not np.isin(body, [Cell.UNKNOWN, Cell.WALL]).any()
     assert agent.status is AgentStatus.REACHED_GOAL
+    assert agent.stats.goal_seen_tick is not None
+    assert agent.stats.goal_seen_tick <= agent.stats.ticks
 
 
 def test_power_accounting():
@@ -208,30 +217,102 @@ def test_runs_out_of_power():
     assert sim.agents[0].power == 0
 
 
-def test_agent_believes_original_and_replans():
-    env = make_env(width=30, height=14, spawn=(1, 5), goal=(25, 5))
+def test_explorer_starts_knowing_only_its_footprint():
+    env = make_env()
+    agent = Simulation(env).agents[0]
+    assert (agent.belief.region(1, 3, 4, 4) == Cell.EMPTY).all()
+    assert int((agent.belief.grid != Cell.UNKNOWN).sum()) == 16
+    assert not (agent.belief.grid == Cell.GOAL).any()
+
+
+def test_look_stops_at_walls():
+    env = make_env(walls=[(10, 3, 1, 2)])
+    obs = look(env, Pose(1, 3, Heading.EAST), Heading.EAST, 4)
+    seen = set(zip(obs.xs.tolist(), obs.ys.tolist()))
+    # Rows 3-4 are blocked at x=10: the wall is seen, nothing behind it.
+    assert (10, 3) in seen and (11, 3) not in seen
+    assert (9, 4) in seen and (11, 4) not in seen
+    # Rows 5-6 are open to the edge of the grid and see the goal.
+    assert {(x, 5) for x in range(5, 20)} <= seen
+    assert Cell.GOAL in obs.values.tolist()
+    # Nothing outside the 4-wide beam.
+    assert all(3 <= y <= 6 for _, y in seen)
+
+
+def test_look_gains_match_brute_force():
+    rng = np.random.default_rng(0)
+    grid = rng.choice([Cell.EMPTY, Cell.WALL, Cell.UNKNOWN], size=(12, 15), p=[0.5, 0.15, 0.35])
+    belief = Environment(grid)
+    gains = look_gains(belief, 4)
+
+    def ray(x, y, d):
+        dx, dy = d.delta
+        n = 0
+        while belief.in_bounds(x, y) and belief.grid[y, x] != Cell.WALL:
+            n += belief.grid[y, x] == Cell.UNKNOWN
+            x, y = x + dx, y + dy
+        return n
+
+    for y in range(gains.shape[1]):
+        for x in range(gains.shape[2]):
+            starts = {
+                Heading.EAST: [(x + 4, y + i) for i in range(4)],
+                Heading.WEST: [(x - 1, y + i) for i in range(4)],
+                Heading.SOUTH: [(x + i, y + 4) for i in range(4)],
+                Heading.NORTH: [(x + i, y - 1) for i in range(4)],
+            }
+            for d, cells in starts.items():
+                assert gains[d, y, x] == sum(ray(cx, cy, d) for cx, cy in cells), (d, x, y)
+
+
+def test_explorer_searches_then_goes_to_goal():
+    # The goal is behind the agent and round a corner, so it must explore.
+    env = make_env(width=30, height=20, spawn=(12, 1), goal=(1, 15), walls=[(0, 10, 20, 1)])
     sim = Simulation(env)
-    # Block the straight route in the true world only.
-    sim.environment.add_wall(14, 4, 2, 6)
     agent = sim.agents[0]
+    modes = []
+    while sim.step():
+        modes.append(agent.mode)
+    assert agent.status is AgentStatus.REACHED_GOAL
+    assert modes[0] is Mode.EXPLORE and modes[-1] is Mode.GO_TO_GOAL
+    assert agent.stats.goal_seen_tick > 1
+    assert agent.stats.bumps == 0
+
+
+def test_explorer_stuck_when_goal_unreachable():
+    env = make_env(walls=[(10, 0, 1, 10)])
+    sim = Simulation(env)
+    result = sim.run()
+    agent = sim.agents[0]
+    assert agent.status is AgentStatus.STUCK
+    assert agent.mode is Mode.EXPLORE
+    assert agent.stats.goal_seen_tick is None
+    # It explored its whole side of the wall but nothing beyond.
+    assert (agent.belief.region(0, 0, 10, 10) != Cell.UNKNOWN).all()
+    assert (agent.belief.region(11, 0, 9, 10) == Cell.UNKNOWN).all()
+    assert result.agents[0].observed_fraction < 0.6
+
+
+def test_replans_when_path_blocked_after_goal_seen():
+    env = make_env(width=30, height=14, spawn=(1, 5), goal=(25, 5))
+    sim = Simulation(env, tracker=default_tracker())  # facing east: sees the goal at once
+    agent = sim.agents[0]
+    sim.step()
+    assert agent.mode is Mode.GO_TO_GOAL
+    sim.environment.add_wall(14, 4, 2, 6)
     result = sim.run()
     assert agent.status is AgentStatus.REACHED_GOAL
-    assert agent.stats.replans >= 2
     assert agent.stats.turns > 0
     assert (agent.belief.region(14, 4, 1, 6) == Cell.WALL).any()
-    assert (sim.original.region(14, 4, 2, 6) == Cell.EMPTY).all()
     assert result.success
+    assert result.assumptions["agent"]["planned_path_clear"]["first_broken_tick"] is not None
 
 
-def test_scheduled_change_and_blocked_path_scenario():
-    sim = build_simulation(
-        ScenarioConfig(MAPS / "one_wall.bmp", block_at=10), tracker=None
-    )
+def test_scheduled_block_scenario():
+    sim = build_simulation(ScenarioConfig(MAPS / "one_wall.bmp", block_at=10))
     result = sim.run()
     assert result.success
-    assert any("block" in c for c in result.changes)
-    stats = result.assumptions["agent"]["planned_path_clear"]
-    assert stats["first_broken_tick"] is not None
+    assert any("blocked path" in c for c in result.changes)
 
 
 # ------------------------------------------------------------------ assumptions
@@ -242,14 +323,15 @@ def test_tracker_records_first_break():
     tracker = AssumptionTracker()
 
     @tracker.assumption(threshold=0.5)
-    def far_from_goal(agent, environment):
-        return 1.0 if agent.pose.x < 8 else 0.0
+    def early(agent, environment):
+        return 1.0 if agent.stats.ticks < 5 else 0.0
 
     sim = Simulation(env, tracker=tracker)
     sim.run()
-    h = tracker.history["agent"]["far_from_goal"]
-    assert h.first_broken_tick == 7  # moved from x=1 to x=8 after 7 ticks
-    assert tracker.ever_broken("agent") == {"far_from_goal": 7}
+    h = tracker.history["agent"]["early"]
+    assert h.values[:4] == [1.0] * 4
+    assert h.first_broken_tick == 5
+    assert tracker.ever_broken("agent") == {"early": 5}
 
 
 def test_tracker_rejects_out_of_range():
@@ -273,3 +355,47 @@ def test_batch_is_reproducible(tmp_path):
     out = tmp_path / "results.csv"
     write_csv(a, out)
     assert len(out.read_text().splitlines()) == 6
+
+
+# ---------------------------------------------------------------------- editing
+
+
+def test_brush_lays_walls_along_drag_without_gaps():
+    from toy_tracking.editing import WallBrush
+
+    env = make_env()
+    brush = WallBrush(env, lambda x, y: False)
+    assert brush.begin(6, 0)
+    brush.drag_to(12, 0)  # jump several cells in one event
+    brush.drag_to(12, 2)
+    assert brush.end() == 9
+    assert (env.region(6, 0, 7, 1) == Cell.WALL).all()
+    assert (env.region(12, 0, 1, 3) == Cell.WALL).all()
+
+
+def test_brush_mode_is_set_by_first_cell():
+    from toy_tracking.editing import WallBrush
+
+    env = make_env(walls=[(6, 0, 3, 1)])
+    brush = WallBrush(env, lambda x, y: False)
+    assert brush.begin(6, 0)  # starts on a wall: erase mode
+    brush.drag_to(10, 0)  # (9, 0) and (10, 0) are empty and stay empty
+    assert brush.end() == 3
+    assert (env.region(6, 0, 5, 1) == Cell.EMPTY).all()
+
+
+def test_brush_skips_protected_goal_and_out_of_bounds():
+    from toy_tracking.editing import WallBrush
+
+    env = make_env()
+    protected = lambda x, y: x == 3
+    brush = WallBrush(env, protected)
+    assert not brush.begin(3, 0)
+    assert not brush.begin(-1, 0)
+    assert brush.begin(0, 1)
+    brush.drag_to(-5, 1)  # leaves the grid
+    brush.drag_to(19, 4)  # crosses the protected column and the goal
+    assert brush.end() > 0
+    assert (env.region(3, 0, 1, env.height) == Cell.EMPTY).all()
+    assert (env.region(15, 3, 4, 4) == Cell.GOAL).all()
+    assert env.get(0, 1) == Cell.WALL and env.get(19, 4) == Cell.WALL

@@ -27,7 +27,6 @@ def _add_scenario_args(p: argparse.ArgumentParser) -> None:
         default="east",
         help="initial facing",
     )
-    p.add_argument("--sensor-range", type=int, default=1, help="cells sensed ahead")
     p.add_argument(
         "--random-walls",
         type=int,
@@ -49,7 +48,6 @@ def _config(args: argparse.Namespace) -> ScenarioConfig:
         map_path=args.map,
         power=PowerConfig(args.capacity, args.tick_cost, args.move_cost, args.turn_cost),
         heading=Heading[args.heading.upper()],
-        sensor_range=args.sensor_range,
         random_walls=args.random_walls,
         block_at=args.block_at,
         max_ticks=args.max_ticks,

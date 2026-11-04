@@ -29,12 +29,21 @@ The viewer starts paused.
 | SPACE | pause / resume |
 | RIGHT or `.` | step one tick (while paused) |
 | UP / DOWN | faster / slower (1–480 ticks/s) |
-| B | left pane: original map / the agent's belief |
+| B | left pane: the agent's belief / the original map |
 | R | reset |
-| click (right pane) | add or remove a wall in the modified environment |
+| click / drag (right pane) | paint walls in the modified environment. If the stroke starts on a wall it erases walls instead. Goal cells and the agent's body are never changed. |
 | ESC | quit |
 
-The left pane shows the original environment. The right pane shows the modified (true) environment, with added walls in dark red and removed walls in pink. The orange line is the agent's planned path, and the yellow outline marks the cells its sensor sees.
+The left pane shows what the agent believes the environment is. Cells it has never observed are dark purple. The right pane shows the modified (true) environment, with added walls in dark red and removed walls in pink. On both panes the orange line is the agent's planned path, the yellow bar on the agent's body shows which way it is looking, and the yellow beam marks the cells it saw this tick. The HUD shows the agent's mode (`explore` or `go_to_goal`), the share of the map it has observed, and the tick it first saw the goal.
+
+## How the agent works
+
+The agent starts knowing only the grid's size and that its own 4x4 footprint is empty. It doesn't know where the goal is.
+
+- **Actions.** Each tick the agent picks a movement (forward, turn left 90°, turn right 90°, or wait) and a direction to look in (up, down, left or right). The movement happens first. Then the agent sees everything in a straight line in the look direction: one ray per row or column of its 4-wide body, each stopping at the first wall. The wall itself is seen, but nothing behind it. Looking costs no power.
+- **Exploring.** Until it sees the goal, the agent tries to observe as much as possible. It moves only through cells it knows are empty, heading for the spot with the best ratio of unknown cells it could see from there to the power needed to reach it. Each tick it looks in whichever direction reveals the most unknown cells.
+- **Going to the goal.** As soon as it sees any goal cell, it plans an A* path to the goal that minimises power, treating unknown cells as passable. It looks where it's heading, never steps into an unknown cell without looking at it first, and replans if what it sees blocks the path.
+- **Stuck.** If the goal can't be reached, the agent ends as `stuck`. That happens when it has explored everything it can reach without seeing the goal, or when walls cut off a goal it has already seen.
 
 ## Batch runs
 
@@ -42,7 +51,7 @@ The left pane shows the original environment. The right pane shows the modified 
 python batch.py maps/turns.bmp --runs 100 --random-walls 4 --out results.csv
 ```
 
-This prints a summary (success rate, power used, how often each assumption broke) and writes one CSV row per run. Each batch is reproducible from `--seed`.
+This prints a summary (success rate, power used, how often each assumption broke) and writes one CSV row per run, including the tick the goal was first seen (`goal_seen_tick`) and the share of the map observed (`observed_fraction`). Each batch is reproducible from `--seed`.
 
 ## Shared options (`view.py` and `batch.py`)
 
@@ -53,9 +62,8 @@ This prints a summary (success rate, power used, how often each assumption broke
 | `--move-cost` | 1.0 | power per forward move |
 | `--turn-cost` | 0.5 | power per 90° turn |
 | `--heading` | east | initial facing |
-| `--sensor-range` | 1 | how many cells ahead the agent senses |
 | `--random-walls N` | 0 | add N random wall segments to the modified environment |
-| `--block-at T` | – | at tick T, drop a wall onto the agent's planned path |
+| `--block-at T` | – | at tick T, drop a wall onto the agent's planned path, or onto the true shortest path to the goal if the agent's own plan is too short |
 | `--max-ticks` | 10000 | stop after this many ticks |
 | `--seed` | 0 | random seed |
 
@@ -77,8 +85,9 @@ from toy_tracking import AssumptionTracker, ScenarioConfig, build_simulation
 tracker = AssumptionTracker()
 
 @tracker.assumption(threshold=0.5)
-def path_unchanged(agent, env):
-    return 1.0 if (agent.belief.grid == env.grid).all() else 0.0
+def found_goal_quickly(agent, env):
+    # Holds while the agent has seen the goal or is still within 100 ticks.
+    return 1.0 if agent.stats.goal_seen_tick is not None or agent.stats.ticks < 100 else 0.0
 
 sim = build_simulation(ScenarioConfig("maps/one_wall.bmp", block_at=12), tracker=tracker)
 result = sim.run()
@@ -97,8 +106,10 @@ python -m pytest
 
 - `view.py`, `batch.py` – entry scripts
 - `toy_tracking/environment.py` – `Environment` (BMP loading and mutation helpers), plus an `Entity` base class for future traps and interactables
-- `toy_tracking/agent.py` – the `Agent` base class, `AStarAgent` (plans on its belief, which starts as the original map, senses ahead and replans), and `plan_path` (A* over x, y and heading that minimises power)
-- `toy_tracking/simulation.py` – `Simulation` (runs actions against the true environment, charges power, supports multiple agents)
+- `toy_tracking/agent.py` – actions (`Move` × look `Heading`), the `Agent` base class, `ExplorerAgent`, `plan_path` (A* over x, y and heading that minimises power), and `plan_exploration` and `look_gains` (choosing what to explore)
+- `toy_tracking/sensing.py` – what an agent can perceive: `look` (raycasts that stop at walls) and `touch` (on bumping into something)
+- `toy_tracking/editing.py` – click-and-drag wall painting used by the viewer
+- `toy_tracking/simulation.py` – `Simulation` (runs moves against the true environment, delivers observations, charges power, supports multiple agents)
 - `toy_tracking/assumptions.py` – `AssumptionTracker` and the example assumptions
 - `toy_tracking/scenarios.py`, `batch.py`, `viewer.py` (arcade), `cli.py`
 - `tools/make_maps.py` – generates the example maps

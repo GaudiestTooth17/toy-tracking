@@ -34,6 +34,8 @@ class Cell(IntEnum):
     EMPTY = 0
     WALL = 1
     GOAL = 2
+    # Only appears in an agent's belief: a cell it has never observed.
+    UNKNOWN = 3
     # Future cell types (e.g. TRAP) slot in here; add a colour to PALETTE and
     # decide whether they block movement in Environment.BLOCKING.
 
@@ -42,7 +44,10 @@ PALETTE: dict[Cell, tuple[int, int, int]] = {
     Cell.EMPTY: (255, 255, 255),
     Cell.WALL: (0, 0, 0),
     Cell.GOAL: (0, 255, 0),
+    Cell.UNKNOWN: (48, 16, 72),
 }
+# Cell types that may appear in a map file.
+MAP_CELLS = (Cell.EMPTY, Cell.WALL, Cell.GOAL)
 SPAWN_COLOR = (0, 0, 255)
 
 # Max squared RGB distance for a pixel to count as a palette colour. Allows
@@ -107,7 +112,7 @@ class Environment:
     def from_image(cls, img: Image.Image) -> Environment:
         rgb = np.asarray(img.convert("RGB"), dtype=np.int32)
         h, w, _ = rgb.shape
-        colors = [*PALETTE.items(), (None, SPAWN_COLOR)]
+        colors = [*((c, PALETTE[c]) for c in MAP_CELLS), (None, SPAWN_COLOR)]
         dists = np.stack(
             [((rgb - np.array(c)) ** 2).sum(axis=2) for _, c in colors], axis=0
         )
@@ -159,10 +164,18 @@ class Environment:
     def overlaps_goal(self, x: int, y: int, size: int = AGENT_SIZE) -> bool:
         return bool((self.region(x, y, size, size) == Cell.GOAL).any())
 
-    def free_positions(self, size: int = AGENT_SIZE) -> np.ndarray:
+    def free_positions(
+        self, size: int = AGENT_SIZE, blocking: frozenset[Cell] | None = None
+    ) -> np.ndarray:
         """Boolean ``[y, x]`` mask of top-left positions where a ``size`` x
-        ``size`` body fits without touching a blocking cell."""
-        return _window_count(np.isin(self.grid, list(self.BLOCKING)), size) == 0
+        ``size`` body fits without touching a blocking cell. ``blocking``
+        defaults to :attr:`BLOCKING`."""
+        blocking = self.BLOCKING if blocking is None else blocking
+        return _window_count(np.isin(self.grid, list(blocking)), size) == 0
+
+    def known_fraction(self) -> float:
+        """Fraction of cells that are not UNKNOWN."""
+        return float((self.grid != Cell.UNKNOWN).mean())
 
     def goal_positions(self, size: int = AGENT_SIZE) -> np.ndarray:
         """Boolean ``[y, x]`` mask of top-left positions where a ``size`` x
@@ -189,6 +202,10 @@ class Environment:
 
     def fill_rect(self, x: int, y: int, width: int, height: int, cell: Cell) -> None:
         self.region(x, y, width, height)[:] = cell
+        self.version += 1
+
+    def set_cells(self, xs: np.ndarray, ys: np.ndarray, values: np.ndarray) -> None:
+        self.grid[ys, xs] = values
         self.version += 1
 
     def copy_region_from(

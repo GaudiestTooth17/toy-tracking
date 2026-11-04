@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .agent import AStarAgent, Heading, PowerConfig, plan_path
+from .agent import Heading, PowerConfig, plan_path
 from .assumptions import AssumptionTracker, default_tracker
 from .environment import AGENT_SIZE, Cell, Environment
 from .simulation import Simulation, default_agents
@@ -41,11 +41,14 @@ def random_walls(
 
 def block_planned_path(sim: Simulation, steps_ahead: int = 8, agent_index: int = 0) -> str:
     """Drop an agent-sized wall block onto the agent's planned path, at least
-    ``steps_ahead`` actions ahead and clear of the agent's body and the goal."""
+    ``steps_ahead`` moves ahead and clear of the agent's body and the goal.
+
+    If the agent's current plan is too short (e.g. it is still exploring),
+    the true shortest path to the goal is blocked instead."""
     agent = sim.agents[agent_index]
     path = agent.planned_path
-    if not path and isinstance(agent, AStarAgent):
-        planned = plan_path(agent.belief, agent.pose, agent.power_config, agent.size)
+    if len(path) <= steps_ahead:
+        planned = plan_path(sim.environment, agent.pose, agent.power_config, agent.size)
         path = planned[1] if planned else []
 
     s = agent.size
@@ -64,7 +67,6 @@ class ScenarioConfig:
     map_path: str | Path
     power: PowerConfig = PowerConfig()
     heading: Heading = Heading.EAST
-    sensor_range: int = 1
     random_walls: int = 0
     block_at: int | None = None
     max_ticks: int = 10_000
@@ -76,10 +78,10 @@ def build_simulation(
     tracker: AssumptionTracker | None = None,
 ) -> Simulation:
     """Load a map and apply the configured modifications to the true world.
-    The agent's belief is always the unmodified original map."""
+    Agents start knowing nothing about either."""
     rng = rng if rng is not None else np.random.default_rng()
     original = Environment.from_bmp(config.map_path)
-    agents = default_agents(original, config.power, config.heading, config.sensor_range)
+    agents = default_agents(original, config.power, config.heading)
     sim = Simulation(
         original,
         agents=agents,

@@ -5,11 +5,13 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from .agent import Action, Agent, AgentStatus, AStarAgent, Heading, Pose, PowerConfig
+from .agent import Action, Agent, AgentStatus, ExplorerAgent, Heading, Move, Pose, PowerConfig
 from .assumptions import AssumptionTracker
 from .environment import Environment
+from .sensing import look, touch
 
-ChangeFn = Callable[["Simulation"], None]
+# May return a string describing what it did, which is added to the change log.
+ChangeFn = Callable[["Simulation"], str | None]
 
 
 @dataclass
@@ -30,6 +32,8 @@ class AgentResult:
     waits: int
     bumps: int
     replans: int
+    goal_seen_tick: int | None
+    observed_fraction: float | None
 
 
 @dataclass
@@ -48,6 +52,10 @@ class SimulationResult:
 class Simulation:
     """Holds the original environment, the (modifiable) true environment,
     the agents and the assumption tracker.
+
+    Each tick, every agent decides an action (a move plus a look direction);
+    the move is executed against the true environment, then the agent
+    receives what it sees in the look direction.
 
     The original environment is never mutated. Modify ``sim.environment``
     directly, or with :meth:`schedule` to apply a change at a given tick.
@@ -83,15 +91,18 @@ class Simulation:
             return False
 
         for change in [c for c in self.scheduled if c.tick == self.tick]:
-            change.apply(self)
-            self.change_log.append(f"tick {self.tick}: {change.description or 'change'}")
+            detail = change.apply(self)
+            text = change.description or "change"
+            if isinstance(detail, str) and detail:
+                text = f"{text} ({detail})"
+            self.change_log.append(f"tick {self.tick}: {text}")
 
         for entity in list(self.environment.entities):
             entity.on_tick(self)
 
         for agent in self.agents:
             if agent.active:
-                self._execute(agent, agent.decide(self.environment))
+                self._execute(agent, agent.decide())
 
         self.tick += 1
         self.tracker.update(self.tick, self.agents, self.environment)
@@ -106,9 +117,10 @@ class Simulation:
         cfg = agent.power_config
         cost = cfg.action_cost(action)
         agent.stats.ticks += 1
+        move = action.move
 
-        if action is Action.FORWARD:
-            target = agent.pose.apply(action)
+        if move is Move.FORWARD:
+            target = agent.pose.apply(move)
             if self._can_occupy(agent, target):
                 agent.pose = target
                 agent.stats.moves += 1
@@ -120,12 +132,16 @@ class Simulation:
                 # Didn't move forward, so only the tick is charged.
                 cost = cfg.per_tick
                 agent.stats.bumps += 1
-                agent.on_blocked(self.environment)
-        elif action in (Action.TURN_LEFT, Action.TURN_RIGHT):
-            agent.pose = agent.pose.apply(action)
+                agent.observe(touch(self.environment, agent.pose, agent.size))
+                agent.on_blocked()
+        elif move in (Move.TURN_LEFT, Move.TURN_RIGHT):
+            agent.pose = agent.pose.apply(move)
             agent.stats.turns += 1
         else:
             agent.stats.waits += 1
+
+        agent.look = action.look
+        agent.observe(look(self.environment, agent.pose, action.look, agent.size))
 
         agent.power -= cost
         agent.stats.power_used += cost
@@ -164,6 +180,8 @@ class Simulation:
                 waits=a.stats.waits,
                 bumps=a.stats.bumps,
                 replans=a.stats.replans,
+                goal_seen_tick=a.stats.goal_seen_tick,
+                observed_fraction=a.observed_fraction,
             )
             for a in self.agents
         ]
@@ -189,18 +207,17 @@ def default_agents(
     env: Environment,
     power_config: PowerConfig | None = None,
     heading: Heading = Heading.EAST,
-    sensor_range: int = 1,
 ) -> list[Agent]:
-    """One A* agent per spawn, each believing the given environment."""
+    """One explorer per spawn. Explorers only know the grid's size."""
     if not env.spawns:
         raise ValueError("Environment has no agent spawn")
     return [
-        AStarAgent(
+        ExplorerAgent(
             Pose(s.x, s.y, heading),
-            belief=env,
+            env.width,
+            env.height,
             power_config=power_config,
             name=f"agent{i}" if len(env.spawns) > 1 else "agent",
-            sensor_range=sensor_range,
         )
         for i, s in enumerate(env.spawns)
     ]
