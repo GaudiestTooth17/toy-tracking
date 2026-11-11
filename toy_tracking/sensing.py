@@ -7,7 +7,8 @@ from dataclasses import dataclass
 import numpy as np
 
 from .agent import Heading, Pose
-from .environment import Cell, Environment
+from .environment import Environment
+from .vision import VisionConfig, visible_cells
 
 
 @dataclass(frozen=True)
@@ -28,30 +29,22 @@ class Observation:
         return len(self.xs)
 
 
-def look(env: Environment, pose: Pose, direction: Heading, size: int) -> Observation:
-    """Everything in a straight line from the body's edge in ``direction``.
+def look(
+    env: Environment,
+    pose: Pose,
+    direction: Heading,
+    size: int,
+    vision: VisionConfig | None = None,
+) -> Observation:
+    """What the body sees looking out of its side facing ``direction``.
 
-    The body casts one ray per row/column it spans (``size`` rays). Each ray
-    continues until it leaves the grid or hits a wall; the wall itself is seen
-    but nothing behind it.
+    One ray leaves each cell along that side and the rays fan out by
+    ``vision.fov_degrees`` (default 0: straight ahead, one ray per row or
+    column of the body). Each ray continues until it leaves the grid, hits a
+    wall (which is seen, but nothing behind it) or has crossed
+    ``vision.max_range`` cells. See :mod:`toy_tracking.vision`.
     """
-    dx, dy = direction.delta
-    if direction is Heading.EAST:
-        starts = [(pose.x + size, pose.y + i) for i in range(size)]
-    elif direction is Heading.WEST:
-        starts = [(pose.x - 1, pose.y + i) for i in range(size)]
-    elif direction is Heading.NORTH:
-        starts = [(pose.x + i, pose.y - 1) for i in range(size)]
-    else:
-        starts = [(pose.x + i, pose.y + size) for i in range(size)]
-
-    cells = []
-    for x, y in starts:
-        while env.in_bounds(x, y):
-            cells.append((x, y))
-            if env.grid[y, x] == Cell.WALL:
-                break
-            x, y = x + dx, y + dy
+    cells = visible_cells(env.grid, pose.x, pose.y, int(direction), size, vision or VisionConfig())
     return Observation.from_cells(env, cells)
 
 

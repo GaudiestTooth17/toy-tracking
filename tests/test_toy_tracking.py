@@ -1,3 +1,4 @@
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -5,6 +6,10 @@ import pytest
 from PIL import Image
 
 from toy_tracking import (
+    AgentResult,
+    AssumptionSummary,
+    Dataset,
+    SimulationResult,
     Move,
     AgentStatus,
     AssumptionTracker,
@@ -23,9 +28,13 @@ from toy_tracking import (
     look_gains,
     plan_path,
     run_batch,
-    write_csv,
+    load_dataset,
+    run_rng,
+    summarize,
+    VisionConfig,
 )
 from toy_tracking.agent import _l1_distance_transform
+from toy_tracking.vision import ray_length, stencils
 
 MAPS = Path(__file__).resolve().parent.parent / "maps"
 WHITE, BLACK, GREEN, BLUE = (255, 255, 255), (0, 0, 0), (0, 255, 0), (0, 0, 255)
@@ -275,6 +284,143 @@ def test_look_gains_match_brute_force():
     assert np.array_equal(unknown, weighted)
 
 
+def _straight_look(env, pose, direction, size, max_range=None):
+    """The beam as it was before fields of view: one straight ray per row or
+    column of the body, in that order."""
+    dx, dy = direction.delta
+    starts = {
+        Heading.EAST: [(pose.x + size, pose.y + i) for i in range(size)],
+        Heading.WEST: [(pose.x - 1, pose.y + i) for i in range(size)],
+        Heading.NORTH: [(pose.x + i, pose.y - 1) for i in range(size)],
+        Heading.SOUTH: [(pose.x + i, pose.y + size) for i in range(size)],
+    }[direction]
+    cells = []
+    for x, y in starts:
+        n = 0
+        while env.in_bounds(x, y) and (max_range is None or n < max_range):
+            cells.append((x, y))
+            n += 1
+            if env.grid[y, x] == Cell.WALL:
+                break
+            x, y = x + dx, y + dy
+    return cells
+
+
+def test_straight_look_is_unchanged():
+    rng = np.random.default_rng(1)
+    grid = rng.choice([Cell.EMPTY, Cell.WALL], size=(14, 17), p=[0.85, 0.15]).astype(np.uint8)
+    env = Environment(grid)
+    for max_range in (None, 1, 3):
+        for d in Heading:
+            for x, y in [(0, 0), (6, 5), (13, 10), (3, 9)]:
+                obs = look(env, Pose(x, y, d), d, 4, VisionConfig(0, max_range))
+                assert list(zip(obs.xs.tolist(), obs.ys.tolist())) == _straight_look(
+                    env, Pose(x, y, d), d, 4, max_range
+                ), (max_range, d, x, y)
+
+
+VISIONS = [
+    VisionConfig(),
+    VisionConfig(0, 3),
+    VisionConfig(60, 5),
+    VisionConfig(90, 30),
+    VisionConfig(180, 4),
+    VisionConfig(37.5, 9),
+]
+
+
+@pytest.mark.parametrize("vision", VISIONS, ids=str)
+def test_look_gains_match_look_for_any_field_of_view(vision):
+    rng = np.random.default_rng(2)
+    grid = rng.choice([Cell.EMPTY, Cell.WALL, Cell.UNKNOWN], size=(12, 15), p=[0.5, 0.15, 0.35])
+    belief = Environment(grid.astype(np.uint8))
+    values = rng.random(grid.shape)
+    gains = look_gains(belief, 4, values, vision)
+    for d in Heading:
+        for y in range(gains.shape[1]):
+            for x in range(gains.shape[2]):
+                # look() treats unknown cells as see-through, like the planner.
+                obs = look(belief, Pose(x, y, d), d, 4, vision)
+                assert len(set(zip(obs.xs.tolist(), obs.ys.tolist()))) == len(obs)
+                assert gains[d, y, x] == pytest.approx(values[obs.ys, obs.xs].sum()), (d, x, y)
+
+
+def test_rays_step_sideways_or_forwards_never_diagonally():
+    for vision in VISIONS:
+        for st in stencils(4, vision.fov_degrees, ray_length(vision, 15, 12)):
+            for nodes, parents in st.levels:
+                steps = np.abs(st.dx[nodes] - st.dx[parents]) + np.abs(st.dy[nodes] - st.dy[parents])
+                assert (steps == 1).all()
+
+
+def test_walls_touching_at_corners_block_a_fan():
+    # A diagonal line of walls, each touching the next only at a corner.
+    grid = np.full((30, 30), Cell.EMPTY, dtype=np.uint8)
+    for y in range(20):
+        grid[y, 10 + y] = Cell.WALL
+    env = Environment(grid)
+    obs = look(env, Pose(1, 1, Heading.EAST), Heading.EAST, 4, VisionConfig(180, 25))
+    seen = set(zip(obs.xs.tolist(), obs.ys.tolist()))
+    assert all(x - y <= 10 for x, y in seen)  # nothing beyond the line
+    assert (10, 0) in seen and (12, 2) in seen  # the line itself is seen
+    assert (9, 0) in seen
+
+
+def test_view_distance_counts_cells_along_each_ray():
+    env = Environment(np.full((40, 40), Cell.EMPTY, dtype=np.uint8))
+    pose = Pose(5, 18, Heading.EAST)
+    straight = look(env, pose, Heading.EAST, 4, VisionConfig(0, 6))
+    assert set(straight.xs.tolist()) == set(range(9, 15))
+
+    fan = look(env, pose, Heading.EAST, 4, VisionConfig(90, 6))
+    for x, y in zip(fan.xs.tolist(), fan.ys.tolist()):
+        # A ray from row r of the front edge reaches (x, y) after crossing
+        # (x - 9) + |y - r| + 1 cells.
+        assert min((x - 9) + abs(y - r) for r in range(18, 22)) + 1 <= 6
+    assert (14, 19) in set(zip(fan.xs.tolist(), fan.ys.tolist()))
+    assert set(zip(straight.xs.tolist(), straight.ys.tolist())) < set(zip(fan.xs.tolist(), fan.ys.tolist()))
+
+
+def test_vision_config_is_checked():
+    for bad in [dict(fov_degrees=-1), dict(fov_degrees=181), dict(max_range=0), dict(fov_degrees=90)]:
+        with pytest.raises(ValueError):
+            VisionConfig(**bad)
+
+
+@pytest.mark.parametrize(
+    "stale_weight, stale_time",
+    [(0.05, 200.0), (0.05, 3.0), (0.0, 200.0), (0.05, 0.0)],
+    ids=["default", "rescales-often", "no-rechecking", "constant-stale-value"],
+)
+def test_incremental_fan_gains_match_full_recompute(stale_weight, stale_time):
+    config = ScenarioConfig(
+        MAPS / "turns.bmp",
+        vision=VisionConfig(90, 10),
+        stale_weight=stale_weight,
+        stale_time=stale_time,
+        random_walls=3,
+        block_at=20,
+        max_ticks=120,
+    )
+    sim = build_simulation(config, np.random.default_rng(1))
+    agent = sim.agents[0]
+    while sim.step():
+        if agent.active:
+            full = look_gains(agent.belief, 4, agent.cell_values(), agent.vision)
+            assert np.allclose(agent.gains(), full, rtol=0, atol=1e-9), sim.tick
+    # It must actually be incremental, not recomputing every pose each tick.
+    rows, cols = full.shape[1:]
+    assert agent._gain_tracker.recomputed < 0.5 * 4 * rows * cols * sim.tick
+
+
+def test_explorer_with_a_wide_field_of_view_reaches_goal():
+    config = ScenarioConfig(MAPS / "one_wall.bmp", vision=VisionConfig(120, 12))
+    result = build_simulation(config, np.random.default_rng(0)).run()
+    assert result.success
+    narrow = build_simulation(ScenarioConfig(MAPS / "one_wall.bmp"), np.random.default_rng(0)).run()
+    assert result.agents[0].goal_seen_tick <= narrow.agents[0].goal_seen_tick
+
+
 def test_explorer_searches_then_goes_to_goal():
     # The goal is behind the agent and round a corner, so it must explore.
     env = make_env(width=30, height=20, spawn=(12, 1), goal=(1, 15), walls=[(0, 10, 20, 1)])
@@ -357,7 +503,7 @@ def test_replans_when_path_blocked_after_goal_seen():
     assert agent.stats.turns > 0
     assert (agent.belief.region(14, 4, 1, 6) == Cell.WALL).any()
     assert result.success
-    assert result.assumptions["agent"]["planned_path_clear"]["first_broken_tick"] is not None
+    assert result.assumptions["agent"]["planned_path_clear"].ever_broken
 
 
 def test_scheduled_block_scenario():
@@ -405,7 +551,7 @@ def test_batch_is_reproducible(tmp_path):
     assert [r.ticks for r in a] == [r.ticks for r in b]
     assert [r.changes for r in a] == [r.changes for r in b]
     out = tmp_path / "results.csv"
-    write_csv(a, out)
+    a.save(out)
     assert len(out.read_text().splitlines()) == 6
 
 
@@ -451,3 +597,121 @@ def test_brush_skips_protected_goal_and_out_of_bounds():
     assert (env.region(3, 0, 1, env.height) == Cell.EMPTY).all()
     assert (env.region(15, 3, 4, 4) == Cell.GOAL).all()
     assert env.get(0, 1) == Cell.WALL and env.get(19, 4) == Cell.WALL
+
+
+# ---------------------------------------------------------------------- dataset
+
+
+def test_real_batch_round_trips_through_disk(tmp_path):
+    config = ScenarioConfig(MAPS / "one_wall.bmp", random_walls=3, block_at=5)
+    data = run_batch(lambda i, rng: build_simulation(config, rng), 4, seed=1)
+    assert isinstance(data, Dataset)
+    path = tmp_path / "log.csv"
+    data.save(path)
+
+    loaded = load_dataset(path)
+    assert loaded == data  # whole objects, so no field can go missing unnoticed
+    assert all(isinstance(r, SimulationResult) for r in loaded)
+    assert loaded[0].agents[0].status is data[0].agents[0].status
+    assert loaded.assumption_names == data.assumption_names
+    assert summarize(loaded) == summarize(data)
+
+
+def test_saved_settings_reproduce_each_run(tmp_path):
+    config = ScenarioConfig(
+        MAPS / "one_wall.bmp",
+        power=PowerConfig(capacity=900, per_tick=0.2, per_move=1.5, per_turn=0.25),
+        heading=Heading.SOUTH,
+        stale_weight=0.1,
+        stale_time=100,
+        random_walls=3,
+        block_at=5,
+        max_ticks=500,
+        vision=VisionConfig(60, 10),
+    )
+    path = tmp_path / "log.csv"
+    run_batch(lambda i, rng: build_simulation(config, rng), 3, seed=None).save(path)
+
+    loaded = load_dataset(path)
+    for run, saved in enumerate(loaded):
+        assert saved.config == config
+        assert saved.seed is not None
+        replayed = build_simulation(saved.config, run_rng(saved.seed, run)).run()
+        assert replace(replayed, seed=saved.seed) == saved
+
+
+def _stats(**overrides):
+    values = dict(min=0.5, mean=0.75, final=1.0, threshold=0.5, first_broken_tick=None, broken_ticks=0)
+    return AssumptionSummary(**{**values, **overrides})
+
+
+def test_hard_cases_round_trip_through_disk(tmp_path):
+    # Two agents with different assumptions, runs with different assumptions,
+    # empty fields, and text that collides with the file format.
+    data = Dataset([
+        SimulationResult(
+            ticks=7,
+            agents=[
+                AgentResult("a,\"1\"", AgentStatus.STUCK, 1 / 3, 2 / 3, 1, 2, 3, 4, 5),
+                AgentResult("b", AgentStatus.REACHED_GOAL, 0.1, 0.2, 0, 0, 0, 0, 0, 3, 0.25),
+            ],
+            assumptions={
+                "a,\"1\"": {"dotted.name": _stats(first_broken_tick=2, broken_ticks=4)},
+                "b": {"ticks": _stats(), "config": _stats(), "dotted.name": _stats(min=None, mean=None)},
+            },
+            changes=["first; with separator", "second\nline", "é"],
+            config=ScenarioConfig("maps/a, b.bmp", heading=Heading.WEST),
+            seed=2**128 - 1,
+        ),
+        SimulationResult(
+            ticks=0,
+            agents=[AgentResult("c", AgentStatus.ACTIVE, 0.0, 1.0, 0, 0, 0, 0, 0)],
+            assumptions={"c": {}},
+            changes=[],
+        ),
+    ])
+    path = tmp_path / "log.csv"
+    data.save(path)
+    assert load_dataset(path) == data
+
+
+def test_empty_dataset_round_trips_through_disk(tmp_path):
+    path = tmp_path / "log.csv"
+    Dataset([]).save(path)
+    assert load_dataset(path) == Dataset([])
+
+
+def test_run_without_agents_cannot_be_saved(tmp_path):
+    with pytest.raises(ValueError, match="no agents"):
+        Dataset([SimulationResult(ticks=1, agents=[])]).save(tmp_path / "log.csv")
+
+
+def test_load_dataset_reads_older_logs_and_rejects_bad_columns(tmp_path):
+    header = "run,ticks,name,status,power_used,power_remaining,moves,turns,waits,bumps,replans"
+    agent = "agent,stuck,1.5,998.5,1,2,3,0,4"
+    path = tmp_path / "log.csv"
+
+    # No final/threshold, goal_seen_tick or observed_fraction; "; "-joined changes.
+    path.write_text(f"{header},safe.min,safe.first_broken_tick,changes\n0,10,{agent},0.5,,x; y\n")
+    result = load_dataset(path)[0]
+    assert result.agents[0].status is AgentStatus.STUCK and result.agents[0].goal_seen_tick is None
+    assert result.assumptions["agent"]["safe"] == AssumptionSummary(min=0.5)
+    assert result.changes == ["x", "y"]
+    assert result.config is None and result.seed is None
+
+    # Settings from before vision was configurable load with the default.
+    path.write_text(f"{header},config.map_path\n0,10,{agent},maps/x.bmp\n")
+    assert load_dataset(path)[0].config == ScenarioConfig("maps/x.bmp")
+
+    path.write_text(f"{header},note\n0,10,{agent},hi\n")
+    with pytest.raises(ValueError, match="note"):
+        load_dataset(path)
+    path.write_text(f"{header},safe.nonsense\n0,10,{agent},1\n")
+    with pytest.raises(ValueError, match="nonsense"):
+        load_dataset(path)
+    path.write_text("run,name\n0,agent\n")
+    with pytest.raises(ValueError, match="ticks"):
+        load_dataset(path)
+    path.write_text("run,ticks,name\n0,1,agent\n")
+    with pytest.raises(ValueError, match="moves"):
+        load_dataset(path)

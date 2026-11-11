@@ -45,6 +45,22 @@ class AssumptionHistory:
         return sum(self.values) / len(self.values) if self.values else None
 
 
+@dataclass
+class AssumptionSummary:
+    """One assumption's statistics for one agent over one run."""
+
+    min: float | None = None
+    mean: float | None = None
+    final: float | None = None
+    threshold: float | None = None
+    first_broken_tick: int | None = None
+    broken_ticks: int | None = None
+
+    @property
+    def ever_broken(self) -> bool:
+        return self.first_broken_tick is not None
+
+
 class AssumptionTracker:
     def __init__(self, assumptions: list[Assumption] | None = None):
         self.assumptions: list[Assumption] = list(assumptions or [])

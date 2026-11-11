@@ -14,24 +14,30 @@ from .agent import (
     plan_exploration,
     plan_path,
 )
-from .assumptions import Assumption, AssumptionTracker, default_tracker
-from .batch import run_batch, summarize, write_csv
+from .assumptions import Assumption, AssumptionSummary, AssumptionTracker, default_tracker
+from .batch import run_batch, run_rng, summarize
+from .dataset import Dataset, load_dataset
 from .environment import AGENT_SIZE, Cell, Entity, Environment
 from .sensing import Observation, look, touch
 from .scenarios import ScenarioConfig, block_planned_path, build_simulation, random_walls
-from .simulation import Simulation, SimulationResult, default_agents
+from .simulation import AgentResult, Simulation, SimulationResult, default_agents
+from .vision import GainTracker, VisionConfig
 
 __all__ = [
     "AGENT_SIZE",
     "Action",
     "Agent",
+    "AgentResult",
     "AgentStatus",
     "ExplorerAgent",
     "Assumption",
+    "AssumptionSummary",
     "AssumptionTracker",
     "Cell",
+    "Dataset",
     "Entity",
     "Environment",
+    "GainTracker",
     "Heading",
     "Mode",
     "Move",
@@ -41,10 +47,12 @@ __all__ = [
     "ScenarioConfig",
     "Simulation",
     "SimulationResult",
+    "VisionConfig",
     "block_planned_path",
     "build_simulation",
     "default_agents",
     "default_tracker",
+    "load_dataset",
     "look_gains",
     "plan_exploration",
     "plan_path",
@@ -52,6 +60,6 @@ __all__ = [
     "look",
     "touch",
     "run_batch",
+    "run_rng",
     "summarize",
-    "write_csv",
 ]

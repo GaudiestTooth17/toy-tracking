@@ -4,11 +4,16 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from .agent import Action, Agent, AgentStatus, ExplorerAgent, Heading, Move, Pose, PowerConfig
-from .assumptions import AssumptionTracker
+from .assumptions import AssumptionSummary, AssumptionTracker
 from .environment import Environment
 from .sensing import look, touch
+from .vision import VisionConfig
+
+if TYPE_CHECKING:
+    from .scenarios import ScenarioConfig
 
 # May return a string describing what it did, which is added to the change log.
 ChangeFn = Callable[["Simulation"], str | None]
@@ -24,7 +29,7 @@ class ScheduledChange:
 @dataclass
 class AgentResult:
     name: str
-    status: str
+    status: AgentStatus
     power_used: float
     power_remaining: float
     moves: int
@@ -32,21 +37,29 @@ class AgentResult:
     waits: int
     bumps: int
     replans: int
-    goal_seen_tick: int | None
-    observed_fraction: float | None
+    goal_seen_tick: int | None = None
+    observed_fraction: float | None = None
+
+    @property
+    def success(self) -> bool:
+        return self.status is AgentStatus.REACHED_GOAL
 
 
 @dataclass
 class SimulationResult:
     ticks: int
     agents: list[AgentResult]
-    # assumptions[agent_name][assumption_name] -> summary stats
-    assumptions: dict[str, dict[str, dict]] = field(default_factory=dict)
+    # assumptions[agent_name][assumption_name]
+    assumptions: dict[str, dict[str, AssumptionSummary]] = field(default_factory=dict)
     changes: list[str] = field(default_factory=list)
+    # The settings the run was built from, if it was built from a ScenarioConfig.
+    config: ScenarioConfig | None = None
+    # The batch seed, if it was run by run_batch. See batch.run_rng.
+    seed: int | None = None
 
     @property
     def success(self) -> bool:
-        return all(a.status == AgentStatus.REACHED_GOAL.value for a in self.agents)
+        return all(a.success for a in self.agents)
 
 
 class Simulation:
@@ -68,12 +81,14 @@ class Simulation:
         tracker: AssumptionTracker | None = None,
         environment: Environment | None = None,
         max_ticks: int = 10_000,
+        config: ScenarioConfig | None = None,
     ):
         self.original = original
         self.environment = environment if environment is not None else original.copy()
         self.agents = agents if agents is not None else default_agents(original)
         self.tracker = tracker or AssumptionTracker()
         self.max_ticks = max_ticks
+        self.config = config
         self.tick = 0
         self.scheduled: list[ScheduledChange] = []
         self.change_log: list[str] = []
@@ -141,7 +156,7 @@ class Simulation:
             agent.stats.waits += 1
 
         agent.look = action.look
-        agent.observe(look(self.environment, agent.pose, action.look, agent.size))
+        agent.observe(look(self.environment, agent.pose, action.look, agent.size, agent.vision))
 
         agent.power -= cost
         agent.stats.power_used += cost
@@ -172,7 +187,7 @@ class Simulation:
         agents = [
             AgentResult(
                 name=a.name,
-                status=a.status.value,
+                status=a.status,
                 power_used=round(a.stats.power_used, 6),
                 power_remaining=round(a.power, 6),
                 moves=a.stats.moves,
@@ -187,20 +202,22 @@ class Simulation:
         ]
         thresholds = {a.name: a.threshold for a in self.tracker.assumptions}
         assumptions = {
-            agent_name: {
-                name: {
-                    "min": h.minimum,
-                    "mean": h.mean,
-                    "final": h.latest,
-                    "threshold": thresholds.get(name),
-                    "first_broken_tick": h.first_broken_tick,
-                    "broken_ticks": h.broken_ticks,
-                }
-                for name, h in per_agent.items()
+            a.name: {
+                name: AssumptionSummary(
+                    min=h.minimum,
+                    mean=h.mean,
+                    final=h.latest,
+                    threshold=thresholds.get(name),
+                    first_broken_tick=h.first_broken_tick,
+                    broken_ticks=h.broken_ticks,
+                )
+                for name, h in self.tracker.history.get(a.name, {}).items()
             }
-            for agent_name, per_agent in self.tracker.history.items()
+            for a in self.agents
         }
-        return SimulationResult(self.tick, agents, assumptions, list(self.change_log))
+        return SimulationResult(
+            self.tick, agents, assumptions, list(self.change_log), self.config
+        )
 
 
 def default_agents(
@@ -209,6 +226,7 @@ def default_agents(
     heading: Heading = Heading.EAST,
     stale_weight: float = 0.05,
     stale_time: float = 200.0,
+    vision: VisionConfig | None = None,
 ) -> list[Agent]:
     """One explorer per spawn. Explorers only know the grid's size."""
     if not env.spawns:
@@ -222,6 +240,7 @@ def default_agents(
             name=f"agent{i}" if len(env.spawns) > 1 else "agent",
             stale_weight=stale_weight,
             stale_time=stale_time,
+            vision=vision,
         )
         for i, s in enumerate(env.spawns)
     ]

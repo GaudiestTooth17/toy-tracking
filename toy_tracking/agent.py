@@ -21,6 +21,8 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from .environment import AGENT_SIZE, Cell, Environment
+from .vision import GainTracker, VisionConfig
+from .vision import look_gains as vision_look_gains
 
 if TYPE_CHECKING:
     from .sensing import Observation
@@ -132,8 +134,10 @@ class Agent:
         pose: Pose,
         power_config: PowerConfig | None = None,
         name: str = "agent",
+        vision: VisionConfig | None = None,
     ):
         self.pose = pose
+        self.vision = vision or VisionConfig()
         self.look = pose.heading
         self.power_config = power_config or PowerConfig()
         self.power = self.power_config.capacity
@@ -205,8 +209,9 @@ class ExplorerAgent(Agent):
         cost_offset: float = 5.0,
         stale_weight: float = 0.05,
         stale_time: float = 200.0,
+        vision: VisionConfig | None = None,
     ):
-        super().__init__(pose, power_config, name)
+        super().__init__(pose, power_config, name, vision)
         self.belief = Environment(np.full((height, width), Cell.UNKNOWN, dtype=np.uint8))
         self.belief.clear(pose.x, pose.y, self.size, self.size)
         # Tick each cell was last observed; -1 for never.
@@ -223,6 +228,13 @@ class ExplorerAgent(Agent):
         self.target: Pose | None = None
         self._target_gain = 0.0
         self.needs_replan = True
+        # Straight rays are cheap to evaluate from scratch every tick; fans
+        # are kept up to date incrementally instead.
+        self._gain_tracker = (
+            GainTracker(self.size, self.vision, stale_weight, stale_time)
+            if self.vision.fov_degrees > 0
+            else None
+        )
 
     @property
     def planned_path(self) -> list[Pose]:
@@ -256,7 +268,11 @@ class ExplorerAgent(Agent):
         return values
 
     def gains(self) -> np.ndarray:
-        return look_gains(self.belief, self.size, self.cell_values())
+        """``gains[direction, y, x]``: the exploration value the agent would
+        see from each pose, as :func:`look_gains` with :meth:`cell_values`."""
+        if self._gain_tracker is None:
+            return look_gains(self.belief, self.size, self.cell_values(), self.vision)
+        return self._gain_tracker.gains(self.belief.grid, self.last_seen, self.stats.ticks)
 
     # ---------------------------------------------------------------- decide
     def decide(self) -> Action:
@@ -276,7 +292,7 @@ class ExplorerAgent(Agent):
             elif gains is None:
                 gains = self.gains()
 
-        if not self.plan:
+        if len(self.plan) == 0:
             if gains is not None and gains[:, p.y, p.x].max() > 0:
                 # The best place to look from is right here.
                 return self._act(Move.WAIT, gains)
@@ -468,56 +484,21 @@ def plan_exploration(
 
 
 def look_gains(
-    belief: Environment, size: int = AGENT_SIZE, values: np.ndarray | None = None
+    belief: Environment,
+    size: int = AGENT_SIZE,
+    values: np.ndarray | None = None,
+    vision: VisionConfig | None = None,
 ) -> np.ndarray:
     """``gains[direction, y, x]``: total exploration value a body at top-left
-    ``(x, y)`` could observe by looking in ``direction``.
+    ``(x, y)`` could observe by looking in ``direction``, with ``vision``'s
+    field of view (default: straight rays with no range limit).
 
     ``values[y, x]`` is the value of observing each cell (default: 1 for
-    unknown cells, 0 otherwise). Each ray sums values up to and including the
-    first *known* wall, so it is an optimistic estimate (an unknown cell may
-    turn out to be a wall).
+    unknown cells, 0 otherwise). Sight stops at the first *known* wall, which
+    is counted, so it is an optimistic estimate (an unknown cell may turn out
+    to be a wall). See :mod:`toy_tracking.vision`.
     """
-    grid = belief.grid
-    h, w = grid.shape
-    if values is None:
-        values = (grid == Cell.UNKNOWN).astype(np.float64)
-    wall = grid == Cell.WALL
-    # ray[y, x] for rays travelling east, starting at (x, y); padded with a
-    # zero column at x = w for rays that start off the grid.
-    east = _ray_sums(values, wall)
-    west = _ray_sums(values[:, ::-1], wall[:, ::-1])[:, ::-1]
-    south = _ray_sums(values.T, wall.T).T
-    north = _ray_sums(values[::-1].T, wall[::-1].T).T[::-1]
-
-    rows, cols = h - size + 1, w - size + 1
-    gains = np.zeros((4, rows, cols))
-    zero_col = np.zeros((h, 1))
-    zero_row = np.zeros((1, w))
-    east_p = np.hstack([east, zero_col])  # index x + size may equal w
-    west_p = np.hstack([zero_col, west])  # index x - 1 may be -1 -> shift by 1
-    south_p = np.vstack([south, zero_row])
-    north_p = np.vstack([zero_row, north])
-    for i in range(size):
-        gains[Heading.EAST] += east_p[i : i + rows, size : size + cols]
-        gains[Heading.WEST] += west_p[i : i + rows, 0:cols]
-        gains[Heading.SOUTH] += south_p[size : size + rows, i : i + cols]
-        gains[Heading.NORTH] += north_p[0:rows, i : i + cols]
-    return gains
-
-
-def _ray_sums(values: np.ndarray, wall: np.ndarray) -> np.ndarray:
-    """For rays travelling in +x from each cell: sum of ``values`` from that
-    cell up to and including the first known wall."""
-    h, w = values.shape
-    # suffix[y, x] = sum of values in [x, w); two zero columns so that
-    # next_wall + 1 is always a valid index.
-    suffix = np.zeros((h, w + 2))
-    suffix[:, :w] = np.cumsum(values[:, ::-1], axis=1)[:, ::-1]
-    # next_wall[y, x] = first index >= x holding a wall (w if none)
-    idx = np.where(wall, np.arange(w), w)
-    next_wall = np.minimum.accumulate(idx[:, ::-1], axis=1)[:, ::-1]
-    return suffix[:, :w] - np.take_along_axis(suffix, next_wall + 1, axis=1)
+    return vision_look_gains(belief.grid, size, values, vision)
 
 
 def _search(free, start, power, is_goal, heuristic):

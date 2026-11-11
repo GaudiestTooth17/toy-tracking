@@ -11,6 +11,7 @@ from .agent import Heading, PowerConfig, plan_path
 from .assumptions import AssumptionTracker, default_tracker
 from .environment import AGENT_SIZE, Cell, Environment
 from .simulation import Simulation, default_agents
+from .vision import VisionConfig
 
 
 def random_walls(
@@ -64,7 +65,7 @@ def block_planned_path(sim: Simulation, steps_ahead: int = 8, agent_index: int =
 
 @dataclass
 class ScenarioConfig:
-    map_path: str | Path
+    map_path: Path
     power: PowerConfig = PowerConfig()
     heading: Heading = Heading.EAST
     stale_weight: float = 0.05
@@ -72,6 +73,10 @@ class ScenarioConfig:
     random_walls: int = 0
     block_at: int | None = None
     max_ticks: int = 10_000
+    vision: VisionConfig = VisionConfig()
+
+    def __post_init__(self):
+        self.map_path = Path(self.map_path)
 
 
 def build_simulation(
@@ -84,13 +89,19 @@ def build_simulation(
     rng = rng if rng is not None else np.random.default_rng()
     original = Environment.from_bmp(config.map_path)
     agents = default_agents(
-        original, config.power, config.heading, config.stale_weight, config.stale_time
+        original,
+        config.power,
+        config.heading,
+        config.stale_weight,
+        config.stale_time,
+        config.vision,
     )
     sim = Simulation(
         original,
         agents=agents,
         tracker=tracker or default_tracker(),
         max_ticks=config.max_ticks,
+        config=config,
     )
     for desc in random_walls(sim.environment, rng, config.random_walls):
         sim.change_log.append(f"setup: {desc}")

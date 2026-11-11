@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
-import csv
 from collections.abc import Callable
-from pathlib import Path
 from statistics import mean
 
 import numpy as np
 
+from .dataset import Dataset
 from .simulation import Simulation, SimulationResult
 
 SimulationFactory = Callable[[int, np.random.Generator], Simulation]
+
+
+def run_rng(seed: int, run: int) -> np.random.Generator:
+    """The generator :func:`run_batch` gave run number ``run``."""
+    return np.random.default_rng(np.random.SeedSequence(seed, spawn_key=(run,)))
 
 
 def run_batch(
@@ -19,48 +23,25 @@ def run_batch(
     runs: int,
     seed: int | None = 0,
     progress: Callable[[int, SimulationResult], None] | None = None,
-) -> list[SimulationResult]:
+) -> Dataset:
     """Run ``runs`` simulations built by ``make_simulation(run_index, rng)``.
 
     Each run gets its own generator derived from ``seed`` so a batch is
-    reproducible and individual runs can be replayed.
+    reproducible. Each result records the seed, including the one chosen if
+    ``seed`` is None, and :func:`run_rng` recreates a run's generator from it.
     """
-    seeds = np.random.SeedSequence(seed).spawn(runs)
+    entropy = np.random.SeedSequence(seed).entropy
     results = []
-    for i, s in enumerate(seeds):
-        result = make_simulation(i, np.random.default_rng(s)).run()
+    for i in range(runs):
+        result = make_simulation(i, run_rng(entropy, i)).run()
+        result.seed = entropy
         results.append(result)
         if progress:
             progress(i, result)
-    return results
+    return Dataset(results)
 
 
-def result_rows(results: list[SimulationResult]) -> list[dict]:
-    """One flat row per (run, agent), with assumption stats as columns."""
-    rows = []
-    for run, r in enumerate(results):
-        for a in r.agents:
-            row = {"run": run, "ticks": r.ticks, **vars(a)}
-            for name, stats in r.assumptions.get(a.name, {}).items():
-                for key in ("min", "mean", "first_broken_tick", "broken_ticks"):
-                    row[f"{name}.{key}"] = stats[key]
-            row["changes"] = "; ".join(r.changes)
-            rows.append(row)
-    return rows
-
-
-def write_csv(results: list[SimulationResult], path: str | Path) -> None:
-    rows = result_rows(results)
-    if not rows:
-        return
-    fields = list(dict.fromkeys(k for row in rows for k in row))
-    with open(path, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fields)
-        writer.writeheader()
-        writer.writerows(rows)
-
-
-def summarize(results: list[SimulationResult]) -> str:
+def summarize(results: Dataset) -> str:
     if not results:
         return "No runs."
     agents = [a for r in results for a in r.agents]
@@ -72,8 +53,8 @@ def summarize(results: list[SimulationResult]) -> str:
         f"mean replans: {mean(a.replans for a in agents):.2f}",
         "statuses: "
         + ", ".join(
-            f"{s}={sum(a.status == s for a in agents)}"
-            for s in sorted({a.status for a in agents})
+            f"{s}={sum(a.status.value == s for a in agents)}"
+            for s in sorted({a.status.value for a in agents})
         ),
         "assumptions (broken in % of agent-runs, mean first broken tick):",
     ]
@@ -82,7 +63,7 @@ def summarize(results: list[SimulationResult]) -> str:
     )
     for name in names:
         firsts = [
-            per[name]["first_broken_tick"]
+            per[name].first_broken_tick
             for r in results
             for per in r.assumptions.values()
             if name in per

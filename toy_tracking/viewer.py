@@ -4,7 +4,8 @@ Left pane: what the agent believes the environment is; cells it has never
 observed are dark purple (press B to show the original map instead). Right
 pane: the true, modified environment, with cells that differ from the
 original highlighted. Both panes show the agent, its planned path, the
-direction it is looking (yellow edge) and what it saw this tick.
+direction it is looking (yellow edge) and what it saw this tick. The window
+can be resized, and the panes scale to fill it.
 
 Controls:
     SPACE       pause / resume
@@ -13,6 +14,7 @@ Controls:
     DOWN / -    slower
     B           toggle left pane: agent belief / original map
     R           reset
+    F           toggle fullscreen
     drag        paint walls in the modified environment; starting on a
                 wall erases instead
     ESC         quit
@@ -20,6 +22,7 @@ Controls:
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Callable
 
 import arcade
@@ -35,6 +38,11 @@ SPEEDS = [1, 2, 5, 10, 20, 30, 60, 120, 240, 480]
 MAX_STEPS_PER_FRAME = 50
 
 MARGIN = 20
+MIN_WIDTH = 760
+MIN_PANE_HEIGHT = 120
+# The default cell size: as large as fits this share of the screen, up to MAX_DEFAULT_CELL.
+SCREEN_SHARE = 0.85
+MAX_DEFAULT_CELL = 13
 TITLE_H = 26
 LINE_H = 20
 BG = (32, 34, 40)
@@ -64,28 +72,59 @@ class SimulationViewer(arcade.Window):
         self.make_simulation = make_simulation
         self.sim = make_simulation()
         env = self.sim.original
-        self.cell = cell_size or max(2, min(640 // env.width, 560 // env.height))
-        self.pane_w = env.width * self.cell
-        self.pane_h = env.height * self.cell
 
         n_lines = 4 + len(self.sim.agents) * (1 + len(self.sim.tracker.assumptions))
         self.hud_h = n_lines * LINE_H + MARGIN
-        width = max(900, 2 * self.pane_w + 3 * MARGIN)
-        height = self.hud_h + self.pane_h + TITLE_H + 2 * MARGIN
-        super().__init__(width, height, title)
-        self.background_color = BG
+        # Window height used by everything except the panes.
+        self.chrome_h = self.hud_h + TITLE_H + 2 * MARGIN
 
-        gap = (width - 2 * self.pane_w) / 3
-        self.pane_left = [gap, 2 * gap + self.pane_w]
-        self.pane_bottom = self.hud_h + MARGIN
+        cell = cell_size or self._default_cell()
+        width = max(MIN_WIDTH, round(2 * env.width * cell + 3 * MARGIN))
+        height = round(env.height * cell + self.chrome_h)
+        super().__init__(width, height, title, resizable=True)
+        self.set_minimum_size(MIN_WIDTH, self.chrome_h + MIN_PANE_HEIGHT)
+        self.background_color = BG
+        self._layout(width, height)
 
         self.paused = start_paused
         self.speed_idx = SPEEDS.index(10)
         self.show_belief = True
         self._acc = 0.0
         self._textures: dict[str, tuple[tuple, arcade.Texture]] = {}
+        # Per agent: the observation drawn and its texture.
+        self._view_textures: dict[str, tuple[object, arcade.Texture]] = {}
+        self._texture_ids = itertools.count()
         self._texts: dict[str, arcade.Text] = {}
         self._brush: WallBrush | None = None
+
+    # ----------------------------------------------------------------- layout
+    def _default_cell(self) -> float:
+        """The largest cell size, up to MAX_DEFAULT_CELL, at which the window
+        fits in SCREEN_SHARE of the screen."""
+        try:
+            screen_w, screen_h = arcade.get_display_size()
+        except Exception:
+            screen_w, screen_h = 1280, 800
+        env = self.sim.original
+        fit_w = (screen_w * SCREEN_SHARE - 3 * MARGIN) / (2 * env.width)
+        fit_h = (screen_h * SCREEN_SHARE - self.chrome_h) / env.height
+        return max(1.0, min(MAX_DEFAULT_CELL, fit_w, fit_h))
+
+    def _layout(self, width: float, height: float) -> None:
+        """Scale the panes to the largest size that fits the window, keeping
+        cells square, and centre them in the space above the HUD."""
+        env = self.sim.original
+        avail_w = (width - 3 * MARGIN) / 2
+        avail_h = height - self.chrome_h
+        self.cell = max(0.1, min(avail_w / env.width, avail_h / env.height))
+        self.pane_w = env.width * self.cell
+        self.pane_h = env.height * self.cell
+        gap = (width - 2 * self.pane_w) / 3
+        self.pane_left = [gap, 2 * gap + self.pane_w]
+        self.pane_bottom = self.hud_h + MARGIN + max(0.0, avail_h - self.pane_h) / 2
+
+    def on_resize(self, width: int, height: int) -> None:
+        self._layout(width, height)
 
     # ----------------------------------------------------------------- update
     @property
@@ -109,6 +148,7 @@ class SimulationViewer(arcade.Window):
 
     def reset(self) -> None:
         self._brush = None
+        self._view_textures.clear()
         self.sim = self.make_simulation()
         self._acc = 0.0
 
@@ -127,6 +167,8 @@ class SimulationViewer(arcade.Window):
             self.show_belief = not self.show_belief
         elif symbol == k.R:
             self.reset()
+        elif symbol in (k.F, k.F11):
+            self.set_fullscreen(not self.fullscreen)
         elif symbol == k.ESCAPE:
             self.close()
 
@@ -168,14 +210,16 @@ class SimulationViewer(arcade.Window):
         sim = self.sim
         agent0 = sim.agents[0] if sim.agents else None
         left_env = sim.original
-        left_title = "Original environment"
+        # Each title is a list of versions, longest first; the longest that
+        # fits above its pane is drawn.
+        left_titles = ["Original environment"]
         staleness = None
         if self.show_belief and getattr(agent0, "belief", None) is not None:
             left_env = agent0.belief
-            left_title = f"What {agent0.name} believes"
+            left_titles = [f"What {agent0.name} believes"]
             if hasattr(agent0, "staleness"):
                 staleness = agent0.staleness()
-                left_title += " (faded = not seen recently)"
+                left_titles.insert(0, left_titles[0] + " (faded = not seen recently)")
 
         self._draw_grid(
             "left",
@@ -188,14 +232,16 @@ class SimulationViewer(arcade.Window):
             extra_state=sim.tick if staleness is not None else None,
         )
         self._draw_grid("right", 1, sim.environment, reference=sim.original, spawns=False)
-        for pane, title in ((0, left_title), (1, "Modified environment (truth)")):
+        right_titles = ["Modified environment (truth)", "Truth"]
+        for pane, titles in ((0, left_titles), (1, right_titles)):
             self._label(
                 f"title{pane}",
-                title,
+                titles,
                 self.pane_left[pane],
                 self.pane_bottom + self.pane_h + 8,
                 TEXT,
                 13,
+                max_width=self.pane_w,
             )
             for agent in sim.agents:
                 self._draw_agent(pane, agent)
@@ -237,10 +283,10 @@ class SimulationViewer(arcade.Window):
         )
 
     def _draw_agent(self, pane: int, agent: Agent) -> None:
-        obs = agent.last_observation
-        if obs is not None and len(obs):
-            for l, r, b, t in self._observation_rects(pane, obs):
-                arcade.draw_lrbt_rectangle_filled(l, r, b, t, FOV_COLOR)
+        texture = self._view_texture(agent)
+        if texture is not None:
+            rect = arcade.LBWH(self.pane_left[pane], self.pane_bottom, self.pane_w, self.pane_h)
+            arcade.draw_texture_rect(texture, rect, pixelated=True)
 
         path = agent.planned_path
         if path:
@@ -279,25 +325,29 @@ class SimulationViewer(arcade.Window):
         else:
             arcade.draw_lrbt_rectangle_filled(l, l + w, b, t, SENSOR_COLOR)
 
-    def _observation_rects(self, pane: int, obs):
-        """Screen rectangles covering an observation, one per straight run of
-        cells (a ray is a single row or column segment)."""
-        xs, ys = obs.xs.tolist(), obs.ys.tolist()
-        runs: list[list[int]] = []  # [x0, y0, x1, y1]
-        for x, y in zip(xs, ys):
-            if runs:
-                run = runs[-1]
-                if (y == run[1] == run[3] and x in (run[0] - 1, run[2] + 1)) or (
-                    x == run[0] == run[2] and y in (run[1] - 1, run[3] + 1)
-                ):
-                    run[0], run[1] = min(run[0], x), min(run[1], y)
-                    run[2], run[3] = max(run[2], x), max(run[3], y)
-                    continue
-            runs.append([x, y, x, y])
-        for x0, y0, x1, y1 in runs:
-            l, t = self._to_screen(pane, x0, y0)
-            r, b = self._to_screen(pane, x1 + 1, y1 + 1)
-            yield l, r, b, t
+    def _view_texture(self, agent: Agent) -> arcade.Texture | None:
+        """A see-through layer over the grid marking the cells the agent saw
+        this tick. A wide field of view covers too many cells to draw one by
+        one every frame, so they are drawn once into a texture."""
+        obs = agent.last_observation
+        if obs is None or not len(obs):
+            return None
+        cached = self._view_textures.get(agent.name)
+        if cached is not None and cached[0] is obs:
+            return cached[1]
+        env = self.sim.original
+        rgba = np.zeros((env.height, env.width, 4), np.uint8)
+        rgba[obs.ys, obs.xs] = FOV_COLOR
+        texture = arcade.Texture(
+            Image.fromarray(rgba, "RGBA"), hash=f"view-{agent.name}-{next(self._texture_ids)}"
+        )
+        if cached is not None:
+            try:
+                self.ctx.default_atlas.remove(cached[1])
+            except Exception:
+                pass
+        self._view_textures[agent.name] = (obs, texture)
+        return texture
 
     def _draw_hud(self) -> None:
         sim = self.sim
@@ -313,7 +363,7 @@ class SimulationViewer(arcade.Window):
         self._label(
             "help",
             "SPACE pause   RIGHT step   UP/DOWN speed   B belief   R reset   "
-            "drag: paint/erase walls   ESC quit",
+            "F fullscreen   drag: paint/erase walls   ESC quit",
             x, y, MUTED, 10,
         )
         y -= LINE_H
@@ -330,6 +380,10 @@ class SimulationViewer(arcade.Window):
             if agent.active and mode is not None:
                 state = mode.value
             observed = agent.observed_fraction
+            vision = agent.vision
+            sight = f"   fov {vision.fov_degrees:g}°" if vision.fov_degrees else "   straight beam"
+            if vision.max_range is not None:
+                sight += f", range {vision.max_range}"
             seen = "" if observed is None else f"   observed {observed:.0%}"
             if s.goal_seen_tick is not None:
                 seen += f" (goal seen at tick {s.goal_seen_tick})"
@@ -337,7 +391,7 @@ class SimulationViewer(arcade.Window):
                 f"agent-{agent.name}",
                 f"{agent.name}: {state}   power {agent.power:.1f}/"
                 f"{cfg.capacity:g}   moves {s.moves}  turns {s.turns}  "
-                f"bumps {s.bumps}  replans {s.replans}{seen}",
+                f"bumps {s.bumps}  replans {s.replans}{seen}{sight}",
                 x, y, TEXT, 11,
             )
             history = sim.tracker.history.get(agent.name, {})
@@ -364,12 +418,27 @@ class SimulationViewer(arcade.Window):
                 )
 
     # ---------------------------------------------------------------- helpers
-    def _label(self, key: str, text: str, x: float, y: float, color, size: int) -> None:
+    def _label(
+        self,
+        key: str,
+        text: str | list[str],
+        x: float,
+        y: float,
+        color,
+        size: int,
+        max_width: float | None = None,
+    ) -> None:
+        """Draw text. Given a list of versions, longest first, draws the first
+        one no wider than ``max_width``, or the last one if none fit."""
+        versions = [text] if isinstance(text, str) else text
         t = self._texts.get(key)
         if t is None:
-            t = self._texts[key] = arcade.Text(text, x, y, color, size)
-        else:
-            t.text, t.x, t.y, t.color = text, x, y, color
+            t = self._texts[key] = arcade.Text(versions[0], x, y, color, size)
+        t.x, t.y, t.color = x, y, color
+        for version in versions:
+            t.text = version
+            if max_width is None or t.content_width <= max_width:
+                break
         t.draw()
 
     def _to_screen(self, pane: int, gx: float, gy: float) -> tuple[float, float]:
