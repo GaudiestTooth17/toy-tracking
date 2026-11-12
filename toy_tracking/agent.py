@@ -11,14 +11,15 @@ direction to look in (north/east/south/west, i.e. up/right/down/left).
 
 from __future__ import annotations
 
-import heapq
-import itertools
 from collections import deque
 from dataclasses import dataclass
+from functools import lru_cache
 from enum import Enum, IntEnum
 from typing import TYPE_CHECKING
 
 import numpy as np
+from scipy.sparse import csr_array
+from scipy.sparse.csgraph import dijkstra, shortest_path
 
 from .environment import AGENT_SIZE, Cell, Environment, connected_components
 from .vision import GainTracker, VisionConfig
@@ -94,7 +95,7 @@ class Pose:
 
 @dataclass(frozen=True)
 class PowerConfig:
-    capacity: float = 1000.0
+    capacity: float = 2000.0
     per_tick: float = 0.1
     per_move: float = 1.0
     per_turn: float = 0.5
@@ -437,9 +438,6 @@ def front_rect(pose: Pose, size: int, depth: int) -> tuple[int, int, int, int]:
 # Planning
 
 
-_MOVES = (Move.FORWARD, Move.TURN_LEFT, Move.TURN_RIGHT)
-
-
 def plan_path(
     env: Environment,
     start: Pose,
@@ -447,9 +445,16 @@ def plan_path(
     size: int = AGENT_SIZE,
     blocking: frozenset[Cell] | None = None,
 ) -> tuple[list[Move], list[Pose]] | None:
-    """A* over ``(x, y, heading)`` to any pose touching a goal cell,
-    minimising total power. Cells in ``blocking`` (default: walls) can't be
+    """The cheapest path in power over ``(x, y, heading)`` to any pose
+    touching a goal cell. Cells in ``blocking`` (default: walls) can't be
     entered.
+
+    Runs Dijkstra (scipy's ``dijkstra``) with a cost limit, so a nearby goal
+    doesn't cost a search of the whole map. The limit starts at the least the
+    trip could cost (the Manhattan distance to the nearest goal position
+    times the cost of one step forward) and doubles until a goal is within
+    it. Everything cheaper than the limit has been searched by then, so the
+    goal found is the cheapest. Ties go to the lowest-numbered pose.
 
     Returns the moves and the pose reached after each one, or ``None`` if no
     goal is reachable.
@@ -460,12 +465,33 @@ def plan_path(
         return None
     if goals[start.y, start.x]:
         return [], []
+    free[start.y, start.x] = True  # the agent is standing there
+    rows, cols = free.shape
+    graph = _pose_graph(free, power)
+    source = _pose_index(start, rows, cols)
+    is_goal = np.broadcast_to(goals, (4, rows, cols)).ravel()
 
-    # Manhattan distance to the nearest goal-touching position, scaled by the
-    # cheapest cost of advancing one cell: admissible since turns cost >= 0.
-    step_cost = power.per_move + power.per_tick
-    h_map = _l1_distance_transform(goals) * step_cost
-    return _search(free, start, power, lambda p: goals[p.y, p.x], lambda p: h_map[p.y, p.x])
+    longest_link = max(power.action_cost(Move.FORWARD), power.action_cost(Move.TURN_LEFT))
+    step = power.action_cost(Move.FORWARD)
+    # With every cost 0, every reachable pose costs 0: one search covers it.
+    limit = (
+        max(float(_l1_distance_transform(goals)[start.y, start.x]) * step, longest_link)
+        if longest_link > 0
+        else np.inf
+    )
+    while True:
+        cost, previous = dijkstra(graph, indices=source, return_predecessors=True, limit=limit)
+        goal_cost = np.where(is_goal, cost, np.inf)
+        target = int(np.argmin(goal_cost))
+        if np.isfinite(goal_cost[target]):
+            return _path_to(target, source, previous, rows, cols)
+        # If nothing was reached within one link of the limit, nothing
+        # beyond it can be reached either: every path to an unreached pose
+        # would pass a reached pose that close to the limit.
+        reached = np.isfinite(cost)
+        if not np.isfinite(limit) or not (cost[reached] >= limit - longest_link).any():
+            return None
+        limit *= 2
 
 
 def plan_exploration(
@@ -478,40 +504,123 @@ def plan_exploration(
 ) -> tuple[list[Move], list[Pose]] | None:
     """Dijkstra over known-empty poses, choosing the one that maximises
     ``gain / (cost + cost_offset)`` where ``gain[y, x]`` is the exploration
-    value observable from that position (see :func:`look_gains`).
+    value observable from that position (see :func:`look_gains`). Ties go
+    to the pose that is cheaper to reach.
 
     Returns the moves to reach it (possibly none, if the best spot is where
     the agent stands), or ``None`` if no reachable pose can observe anything.
     """
     free = belief.free_positions(size, frozenset({Cell.WALL, Cell.UNKNOWN}))
+    free[start.y, start.x] = True  # the agent is standing there
     rows, cols = free.shape
-    costs = {m: power.action_cost(m) for m in _MOVES}
-    counter = itertools.count()
-    best_g: dict[Pose, float] = {start: 0.0}
-    parent: dict[Pose, tuple[Pose, Move]] = {}
-    heap = [(0.0, next(counter), start)]
-    best_score, best_pose = 0.0, None
-
-    while heap:
-        g, _, pose = heapq.heappop(heap)
-        if g > best_g[pose]:
-            continue
-        score = gain[pose.y, pose.x] / (g + cost_offset)
-        if score > best_score:
-            best_score, best_pose = score, pose
-        for move in _MOVES:
-            nxt = pose.apply(move)
-            if not (0 <= nxt.x < cols and 0 <= nxt.y < rows and free[nxt.y, nxt.x]):
-                continue
-            ng = g + costs[move]
-            if ng < best_g.get(nxt, float("inf")):
-                best_g[nxt] = ng
-                parent[nxt] = (pose, move)
-                heapq.heappush(heap, (ng, next(counter), nxt))
-
-    if best_pose is None:
+    graph = _pose_graph(free, power)
+    source = _pose_index(start, rows, cols)
+    cost, previous = shortest_path(
+        graph, method="D", directed=True, indices=source, return_predecessors=True
+    )
+    cost = cost.reshape(4, rows, cols)
+    reachable = np.isfinite(cost)
+    score = np.zeros(cost.shape)
+    score[reachable] = np.broadcast_to(gain, cost.shape)[reachable] / (
+        cost[reachable] + cost_offset
+    )
+    best = score.max()
+    if best <= 0:
         return None
-    return _reconstruct(parent, start, best_pose)
+    # Among the best scores, the cheapest pose to reach.
+    ties = np.flatnonzero(score.ravel() == best)
+    target = int(ties[np.argmin(cost.ravel()[ties])])
+    return _path_to(target, source, previous, rows, cols)
+
+
+def _pose_index(pose: Pose, rows: int, cols: int) -> int:
+    return (int(pose.heading) * rows + pose.y) * cols + pose.x
+
+
+def _pose_graph(free: np.ndarray, power: PowerConfig) -> csr_array:
+    """Directed graph over poses ``(heading, y, x)`` (numbered as in
+    :func:`_pose_index`): turning left or right in place and moving forward
+    one cell, each weighted by the power it costs. Links into or out of a
+    position that isn't ``free`` cost infinity, which the search treats as
+    impassable.
+
+    Which pose links to which depends only on the grid's size, so that
+    structure is built once (see :func:`_pose_lattice`) and only the link
+    costs are recomputed here, from whatever is free now.
+    """
+    rows, cols = free.shape
+    turn = power.action_cost(Move.TURN_LEFT)
+    move = power.action_cost(Move.FORWARD)
+    indices, indptr, cost, from_cell, to_cell = _pose_lattice(rows, cols, turn, move)
+    open_cells = free.ravel()
+    data = np.where(open_cells[from_cell] & open_cells[to_cell], cost, np.inf)
+    n = 4 * rows * cols
+    # Zero-cost links (if every cost is set to 0) still count as links:
+    # sparse graphs treat stored zeros as edges.
+    return csr_array((data, indices, indptr), shape=(n, n))
+
+
+@lru_cache(maxsize=8)
+def _pose_lattice(
+    rows: int, cols: int, turn: float, move: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Every link between poses on a ``rows`` x ``cols`` grid as if nothing
+    were blocked, in compressed sparse row form: ``(indices, indptr, cost)``,
+    plus the position (``y * cols + x``) each link leaves and enters. The
+    arrays are shared between calls, so they're made read-only."""
+    ys, xs = np.divmod(np.arange(rows * cols), cols)
+    sources, targets, weights = [], [], []
+    for heading in Heading:
+        here = (int(heading) * rows + ys) * cols + xs
+        for turned in (heading.left(), heading.right()):
+            sources.append(here)
+            targets.append((int(turned) * rows + ys) * cols + xs)
+            weights.append(np.full(len(here), turn))
+        dx, dy = heading.delta
+        nx, ny = xs + dx, ys + dy
+        ok = (nx >= 0) & (nx < cols) & (ny >= 0) & (ny < rows)
+        sources.append(here[ok])
+        targets.append((int(heading) * rows + ny[ok]) * cols + nx[ok])
+        weights.append(np.full(int(ok.sum()), move))
+    n = 4 * rows * cols
+    graph = csr_array(
+        (np.concatenate(weights), (np.concatenate(sources), np.concatenate(targets))),
+        shape=(n, n),
+    )
+    graph.sort_indices()
+    from_cell = np.repeat(np.arange(n), np.diff(graph.indptr)) % (rows * cols)
+    to_cell = graph.indices % (rows * cols)
+    arrays = (graph.indices, graph.indptr, graph.data, from_cell, to_cell)
+    for array in arrays:
+        array.setflags(write=False)
+    return arrays
+
+
+def _path_to(
+    target: int, source: int, previous: np.ndarray, rows: int, cols: int
+) -> tuple[list[Move], list[Pose]]:
+    """The moves from ``source`` to ``target`` along the shortest-path tree,
+    and the pose reached after each one."""
+    chain = [target]
+    while chain[-1] != source:
+        chain.append(int(previous[chain[-1]]))
+    chain.reverse()
+
+    def pose(index: int) -> Pose:
+        heading, rest = divmod(index, rows * cols)
+        y, x = divmod(rest, cols)
+        return Pose(x, y, Heading(heading))
+
+    poses = [pose(i) for i in chain]
+    moves = []
+    for before, after in zip(poses, poses[1:]):
+        if after.heading == before.heading:
+            moves.append(Move.FORWARD)
+        elif after.heading == before.heading.left():
+            moves.append(Move.TURN_LEFT)
+        else:
+            moves.append(Move.TURN_RIGHT)
+    return moves, poses[1:]
 
 
 def look_gains(
@@ -530,43 +639,6 @@ def look_gains(
     to be a wall). See :mod:`toy_tracking.vision`.
     """
     return vision_look_gains(belief.grid, size, values, vision)
-
-
-def _search(free, start, power, is_goal, heuristic):
-    rows, cols = free.shape
-    costs = {m: power.action_cost(m) for m in _MOVES}
-    counter = itertools.count()
-    best: dict[Pose, float] = {start: 0.0}
-    parent: dict[Pose, tuple[Pose, Move]] = {}
-    heap = [(heuristic(start), next(counter), 0.0, start)]
-
-    while heap:
-        _, _, g, pose = heapq.heappop(heap)
-        if g > best.get(pose, float("inf")):
-            continue
-        if is_goal(pose):
-            return _reconstruct(parent, start, pose)
-        for move in _MOVES:
-            nxt = pose.apply(move)
-            if not (0 <= nxt.x < cols and 0 <= nxt.y < rows and free[nxt.y, nxt.x]):
-                continue
-            ng = g + costs[move]
-            if ng < best.get(nxt, float("inf")):
-                best[nxt] = ng
-                parent[nxt] = (pose, move)
-                heapq.heappush(heap, (ng + heuristic(nxt), next(counter), ng, nxt))
-    return None
-
-
-def _reconstruct(parent, start: Pose, end: Pose) -> tuple[list[Move], list[Pose]]:
-    moves, poses = [], []
-    pose = end
-    while pose != start:
-        prev, move = parent[pose]
-        moves.append(move)
-        poses.append(pose)
-        pose = prev
-    return moves[::-1], poses[::-1]
 
 
 def _l1_distance_transform(mask: np.ndarray) -> np.ndarray:

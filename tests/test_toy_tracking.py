@@ -160,6 +160,170 @@ def _uniform_cost(env, start, cfg):
     return None
 
 
+def _reference_cost(env, start, power, blocking=None):
+    """Plain Dijkstra over (x, y, heading) to the cheapest goal-touching
+    pose, or None if there is none reachable."""
+    import heapq
+
+    free, goals = env.free_positions(4, blocking), env.goal_positions(4)
+    best, heap, n = {start: 0.0}, [(0.0, 0, start)], 1
+    while heap:
+        g, _, pose = heapq.heappop(heap)
+        if g > best[pose]:
+            continue
+        if goals[pose.y, pose.x]:
+            return g
+        for move in (Move.FORWARD, Move.TURN_LEFT, Move.TURN_RIGHT):
+            nxt = pose.apply(move)
+            if 0 <= nxt.y < free.shape[0] and 0 <= nxt.x < free.shape[1] and (
+                free[nxt.y, nxt.x] or (nxt.x, nxt.y) == (start.x, start.y)
+            ):
+                ng = g + power.action_cost(move)
+                if ng < best.get(nxt, float("inf")):
+                    best[nxt] = ng
+                    heapq.heappush(heap, (ng, n, nxt))
+                    n += 1
+    return None
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_plan_path_matches_a_reference_search(seed):
+    rng = np.random.default_rng(seed)
+    h, w = (int(v) for v in rng.integers(14, 32, size=2))
+    p = [[0.85, 0.1, 0.05], [0.6, 0.3, 0.1], [0.7, 0.05, 0.25]][seed % 3]
+    grid = rng.choice([Cell.EMPTY, Cell.WALL, Cell.UNKNOWN], size=(h, w), p=p).astype(np.uint8)
+    gx, gy = int(rng.integers(0, w - 3)), int(rng.integers(0, h - 3))
+    grid[gy : gy + 4, gx : gx + 4] = Cell.GOAL
+    env = Environment(grid)
+    blocking = [None, frozenset({Cell.WALL}), frozenset({Cell.WALL, Cell.UNKNOWN})][seed % 3]
+    free = env.free_positions(4, blocking)
+    ys, xs = np.nonzero(free)
+    power = PowerConfig(
+        per_tick=[0.0, 0.1][seed % 2], per_move=[1.0, 0.0, 2.5][seed % 3], per_turn=[0.5, 0.0, 3.0][seed % 3]
+    )
+    for k in rng.choice(len(ys), size=min(6, len(ys)), replace=False):
+        start = Pose(int(xs[k]), int(ys[k]), Heading(int(rng.integers(4))))
+        expected = _reference_cost(env, start, power, blocking)
+        result = plan_path(env, start, power, 4, blocking)
+        if expected is None:
+            assert result is None
+            continue
+        moves, poses = result
+        pose = start
+        for move, after in zip(moves, poses):
+            pose = pose.apply(move)
+            assert pose == after and (free[pose.y, pose.x] or (pose.x, pose.y) == (start.x, start.y))
+        assert env.goal_positions(4)[pose.y, pose.x]
+        assert sum(power.action_cost(m) for m in moves) == pytest.approx(expected)
+
+
+def test_plan_path_handles_zero_costs_and_unreachable_goals():
+    env = make_env(width=30, height=12, spawn=(1, 4), goal=(22, 4))
+    start = Pose(1, 4, Heading.EAST)
+    free = PowerConfig(per_tick=0.0, per_move=0.0, per_turn=0.0)
+    moves, _ = plan_path(env, start, free)
+    assert moves  # found, without looping on a limit that never grows
+    walled = env.copy()
+    walled.fill_rect(20, 2, 1, 8, Cell.WALL)
+    walled.fill_rect(20, 2, 8, 1, Cell.WALL)
+    walled.fill_rect(20, 9, 8, 1, Cell.WALL)
+    walled.fill_rect(27, 2, 1, 8, Cell.WALL)
+    assert plan_path(walled, start, free) is None
+    assert plan_path(walled, start, PowerConfig()) is None
+
+
+def test_pose_graph_matches_one_built_from_scratch():
+    from scipy.sparse import csr_array
+    from scipy.sparse.csgraph import shortest_path
+
+    from toy_tracking.agent import _pose_graph, _pose_index
+
+    def from_scratch(free, power):
+        rows, cols = free.shape
+        src, dst, cost = [], [], []
+        for y, x in zip(*np.nonzero(free)):
+            for heading in Heading:
+                here = Pose(int(x), int(y), heading)
+                for move in (Move.FORWARD, Move.TURN_LEFT, Move.TURN_RIGHT):
+                    nxt = here.apply(move)
+                    if 0 <= nxt.y < rows and 0 <= nxt.x < cols and free[nxt.y, nxt.x]:
+                        src.append(_pose_index(here, rows, cols))
+                        dst.append(_pose_index(nxt, rows, cols))
+                        cost.append(power.action_cost(move))
+        n = 4 * rows * cols
+        return csr_array((cost, (src, dst)), shape=(n, n))
+
+    rng = np.random.default_rng(0)
+    for trial in range(15):
+        h, w = (int(v) for v in rng.integers(6, 20, size=2))
+        free = rng.random((h, w)) < [0.5, 0.8, 0.95][trial % 3]
+        power = PowerConfig(per_tick=[0.0, 0.1][trial % 2], per_move=[0.0, 1.0, 2.5][trial % 3], per_turn=[0.0, 0.5, 3.0][trial % 3])
+        ys, xs = np.nonzero(free)
+        k = int(rng.integers(len(ys)))
+        source = _pose_index(Pose(int(xs[k]), int(ys[k]), Heading(int(rng.integers(4)))), h, w)
+        cached = shortest_path(_pose_graph(free, power), method="D", indices=source)
+        scratch = shortest_path(from_scratch(free, power), method="D", indices=source)
+        assert np.array_equal(cached, scratch), trial
+
+
+def test_pose_graph_cache_is_unchanged_by_use():
+    from toy_tracking.agent import _pose_graph, _pose_lattice
+
+    rng = np.random.default_rng(1)
+    first, second = rng.random((20, 25)) < 0.8, rng.random((20, 25)) < 0.5
+    before = _pose_graph(first, PowerConfig()).data.copy()
+    _pose_graph(second, PowerConfig())
+    assert np.array_equal(_pose_graph(first, PowerConfig()).data, before)
+    indices, indptr, cost, _, _ = _pose_lattice(20, 25, 0.6, 1.1)
+    with pytest.raises(ValueError):
+        cost[0] = 99.0  # shared between calls, so it can't be modified
+
+
+@pytest.mark.parametrize("seed", range(6))
+@pytest.mark.parametrize(
+    "costs", [(0.1, 1.0, 0.5), (0.0, 1.0, 5.0), (0.0, 0.0, 0.0)], ids=["default", "pricey-turns", "free"]
+)
+def test_exploration_planner_picks_the_best_target(seed, costs):
+    import heapq
+
+    from toy_tracking import plan_exploration
+
+    rng = np.random.default_rng(seed)
+    grid = rng.choice([Cell.EMPTY, Cell.WALL, Cell.UNKNOWN], size=(18, 24), p=[0.85, 0.04, 0.11])
+    belief = Environment(grid.astype(np.uint8))
+    free = belief.free_positions(4, frozenset({Cell.WALL, Cell.UNKNOWN}))
+    ys, xs = np.nonzero(free)
+    k = int(rng.integers(len(ys)))
+    start = Pose(int(xs[k]), int(ys[k]), Heading(int(rng.integers(4))))
+    power = PowerConfig(per_tick=costs[0], per_move=costs[1], per_turn=costs[2])
+    gain = look_gains(belief, 4).max(axis=0)
+
+    # Reference: plain Dijkstra over every reachable pose.
+    best, heap, n = {start: 0.0}, [(0.0, 0, start)], 1
+    while heap:
+        g, _, pose = heapq.heappop(heap)
+        if g > best[pose]:
+            continue
+        for move in (Move.FORWARD, Move.TURN_LEFT, Move.TURN_RIGHT):
+            nxt = pose.apply(move)
+            if 0 <= nxt.y < free.shape[0] and 0 <= nxt.x < free.shape[1] and free[nxt.y, nxt.x]:
+                ng = g + power.action_cost(move)
+                if ng < best.get(nxt, float("inf")):
+                    best[nxt] = ng
+                    heapq.heappush(heap, (ng, n, nxt))
+                    n += 1
+    top = max(gain[p.y, p.x] / (g + 5.0) for p, g in best.items())
+
+    moves, poses = plan_exploration(belief, start, power, gain, 4, 5.0)
+    pose = start
+    for move, expected in zip(moves, poses):
+        pose = pose.apply(move)
+        assert pose == expected and free[pose.y, pose.x]
+    spent = sum(power.action_cost(m) for m in moves)
+    assert spent == pytest.approx(best[pose])  # a cheapest way there
+    assert gain[pose.y, pose.x] / (spent + 5.0) == pytest.approx(top)  # the best target
+
+
 @pytest.mark.parametrize("seed", range(8))
 @pytest.mark.parametrize("per_turn", [0.0, 0.5, 5.0])
 def test_planner_is_power_optimal(seed, per_turn):
