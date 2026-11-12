@@ -3,7 +3,7 @@ Use Python. This project is to explore assumption alignment tracking in a grid w
 
 
 # Agent
-Implement a starter agent that uses the A* algorithm to find the shortest path to the goal. It should also consume a configurable amount of power each tick and a configurable amount of power for each space it moves forward and every turn it makes. The agent can only turn at 90 degree angles.
+Implement a starter agent that finds the cheapest path in power to the goal. It should also consume a configurable amount of power each tick and a configurable amount of power for each space it moves forward and every turn it makes. The agent can only turn at 90 degree angles.
 
 There is another object that inspects the agent and environment every tick and tracks if any assumptions about the agent or environment have been broken. I will write the assumptions as functions that take an agent and environment object and output a number between 0 and 1.
 
@@ -28,7 +28,7 @@ Do not implement these, but leave the architecture open for them:
 
 
 # Clarifications
-- Agent knowledge (revised): the agent starts knowing only the grid size and its own footprint, and doesn't know where the goal is. The modified environment is ground truth. While searching, it tries to observe as much of the environment as possible. Once it sees the goal, it uses A* to plan a path there and replans when new observations block that path.
+- Agent knowledge (revised): the agent starts knowing only the grid size and its own footprint, and doesn't know where the goal is. The modified environment is ground truth. While searching, it tries to observe as much of the environment as possible. Once it sees the goal, it plans the cheapest path in power there and replans when new observations block that path.
 - Rechecking: cells the agent has already seen gain exploration value again as time passes since it last saw them, and nearby cells are preferred over distant ones (by the power needed to reach a viewpoint). That way the agent rechecks old cells, and cells along the way, in case the world has changed. Unseen cells always have the highest value, so once a recheck reveals a way into unexplored space, the agent goes there.
 - Actions (revised): an action is a movement (forward, turn left, turn right, wait) combined with a look direction (up, down, left, right). Each tick the movement happens first, then the agent looks. The agent can't see through walls, and looking costs no power.
 - Field of view: one ray leaves each cell along the side of the body the agent looks out of. The field of view is configurable in degrees: 0 (the default) is a straight beam as wide as the body, and wider values fan the rays out up to half the angle either side of straight ahead, up to 180. Each ray stops at the first wall (which is seen) or at the maximum view distance, which counts the cells a ray passes through. Rays never move diagonally, so walls that touch only at a corner block sight. A field of view wider than 0 needs a view distance.
@@ -38,5 +38,5 @@ Do not implement these, but leave the architecture open for them:
 - Sensor fidelity (`sensor-malf-prob`): each cell in an observation is independently misread with this probability, empty space as a wall and walls or goals as empty space. A hallucinated wall blocks line of sight like a real one; past a missed wall, the ray continues as if everything behind it is empty space.
 - Viewer (revised): the left pane shows what the agent believes the environment is, with unobserved cells in dark purple. The right pane shows the modified environment.
 - Visualizer: use the `arcade` library.
-- A* cost: optimize total power. The search state is (x, y, heading); cost = move cost + turn cost (+ per-tick cost per action).
+- Path cost: the cheapest path in power. The search state is (x, y, heading); cost = move cost + turn cost (+ per-tick cost per action).
 - Movement: move forward 1 cell, turn left 90°, turn right 90°, or wait. Each takes one tick. The goal is reached when the agent's 4x4 body overlaps any goal pixel.
