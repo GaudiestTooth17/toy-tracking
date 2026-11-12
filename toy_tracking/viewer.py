@@ -432,7 +432,7 @@ class SimulationViewer(arcade.Window):
                 arcade.draw_line(threshold_x, y - 4, threshold_x, y + 12, TEXT, 1)
                 self._label(
                     f"v-{agent.name}-{a.name}",
-                    f"{value:.2f}  {suffix}",
+                    f"{value:.5f}  {suffix}",
                     bar_x + bar_w + 10, y, BAD if suffix else MUTED, 10,
                 )
 

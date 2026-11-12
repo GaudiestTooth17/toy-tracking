@@ -12,3 +12,6 @@ wheels/
 
 # Virtual environments
 venv/
+
+# Personal notes
+next-changes.md

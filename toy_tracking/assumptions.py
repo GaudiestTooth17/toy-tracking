@@ -140,15 +140,18 @@ def has_power_for_plan(agent: Agent, env: Environment) -> float:
 
 
 def belief_matches_world(agent: Agent, env: Environment) -> float:
-    """1 if every cell the agent has observed still matches the real world,
-    falling towards 0 as the number of stale cells approaches the agent's body
-    area (16 cells). Unobserved cells don't count."""
+    """The share of the cells the agent has a belief about (any cell not
+    unknown) that it believes correctly: cells with a correct belief divided
+    by cells with any belief. 1 before it believes anything."""
     belief = getattr(agent, "belief", None)
     if belief is None:
         return 1.0
     known = belief.grid != Cell.UNKNOWN
-    mismatched = int((known & (belief.grid != env.grid)).sum())
-    return max(0.0, 1.0 - mismatched / (agent.size * agent.size))
+    believed = int(known.sum())
+    if believed == 0:
+        return 1.0
+    correct = int((known & (belief.grid == env.grid)).sum())
+    return correct / believed
 
 
 def goal_stays_put(agent: Agent, env: Environment) -> float:

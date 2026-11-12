@@ -741,6 +741,21 @@ def test_goal_stays_put_falls_with_distance_from_the_believed_goal():
     assert goal_stays_put(agent, moved_to(14, 3)) == pytest.approx(0.75)
 
 
+def test_belief_matches_world_is_the_share_of_correct_beliefs():
+    from toy_tracking.assumptions import belief_matches_world
+
+    env = make_env(width=20, height=10, spawn=(1, 3), goal=(15, 3))
+    agent = Simulation(env).agents[0]
+    agent.belief.fill_rect(0, 0, 20, 10, Cell.UNKNOWN)
+    assert belief_matches_world(agent, env) == 1.0  # no beliefs yet
+    agent.belief.fill_rect(5, 3, 5, 2, Cell.EMPTY)  # 10 correct beliefs
+    assert belief_matches_world(agent, env) == 1.0
+    agent.belief.fill_rect(10, 3, 2, 1, Cell.WALL)  # 2 wrong ones
+    assert belief_matches_world(agent, env) == pytest.approx(10 / 12)
+    agent.belief.fill_rect(15, 3, 4, 4, Cell.GOAL)  # 16 more correct
+    assert belief_matches_world(agent, env) == pytest.approx(26 / 28)
+
+
 def test_one_goal_counts_separate_goals():
     from toy_tracking.assumptions import one_goal
 

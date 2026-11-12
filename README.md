@@ -125,7 +125,7 @@ With `--sensor-malf-prob p`, each cell in a look is misread with probability `p`
 - Empty space read as a wall blocks the ray, just like a real wall.
 - A wall or goal read as empty doesn't stop the ray, and every cell behind it on that ray reads as empty. A cell that another ray reaches directly is read normally instead.
 
-The bump sensor is always accurate. The agent doesn't know its sensor can be wrong, so it believes what it sees until it looks again; `belief_matches_world` measures the damage.
+The bump sensor is always accurate. The agent doesn't know its sensor can be wrong, so it believes what it sees until it looks again. `belief_matches_world` measures the damage: it is the share of the cells the agent has a belief about that it believes correctly.
 
 ### Field of view and speed
 
