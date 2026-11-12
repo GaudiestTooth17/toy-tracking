@@ -117,15 +117,15 @@ def view(argv: list[str] | None = None) -> None:
         default=None,
         help="initial pixels per cell (default: fit the screen); the window can be resized",
     )
+    parser.add_argument(
+        "--settings", action="store_true", help="open the settings window too (or press S)"
+    )
     args = parser.parse_args(argv)
     config = _config(parser, args)
 
     from .viewer import run_viewer  # imported lazily: needs OpenGL
 
-    run_viewer(
-        lambda: build_simulation(config, np.random.default_rng(args.seed)),
-        cell_size=args.cell_size,
-    )
+    run_viewer(config, args.seed, cell_size=args.cell_size, settings=args.settings)
 
 
 def batch(argv: list[str] | None = None) -> None:

@@ -12,7 +12,8 @@ from toy_tracking import (
     SimulationResult,
     Move,
     AgentStatus,
-    AssumptionTracker,
+    AlignmentTracker,
+    ProgressSummary,
     Cell,
     Environment,
     Heading,
@@ -601,6 +602,201 @@ def test_each_cell_is_read_once_per_look():
     assert 0.15 < wrong / total < 0.6  # roughly the malfunction rate
 
 
+# ---------------------------------------------------------------- live settings
+
+
+def _scenario(tmp_path=None, **kw):
+    kw.setdefault("max_ticks", 400)
+    return build_simulation(ScenarioConfig(MAPS / "big.bmp", **kw), np.random.default_rng(0))
+
+
+def test_live_settings_take_effect():
+    sim = _scenario(vision=VisionConfig(60, 10))
+    for _ in range(30):
+        sim.step()
+    agent = sim.agents[0]
+    power_left = agent.power
+    update = sim.update_config(
+        {"power.capacity": 50, "power.per_move": 2, "stale_time": 50, "vision.max_range": 6, "max_ticks": 77}
+    )
+    assert set(update.applied) == {"power.capacity", "power.per_move", "stale_time", "vision.max_range", "max_ticks"}
+    assert agent.power == power_left  # capacity doesn't refill or drain the battery
+    assert agent.power_config.per_move == 2 and agent.power_config.capacity == 50
+    assert agent.stale_time == 50 and agent.vision == VisionConfig(60, 6)
+    assert agent._gain_tracker.vision == VisionConfig(60, 6)  # started over for the new view
+    assert sim.max_ticks == 77 and sim.config.max_ticks == 77
+    assert sim.initial_config.max_ticks == 400
+    sim.update_config({"vision.fov_degrees": 0})
+    assert agent._gain_tracker is None  # straight beams don't need it
+    assert any("settings: power.per_move: 1 -> 2" in c or "power.per_move: 1.0 -> 2" in c for c in sim.change_log)
+
+
+def test_restart_only_settings_wait_for_a_restart():
+    sim = _scenario()
+    update = sim.update_config(heading="north", random_walls=5)
+    assert update.applied == [] and set(update.deferred) == {"heading", "random_walls"}
+    assert sim.config.heading is Heading.NORTH and sim.agents[0].pose.heading is Heading.EAST
+
+
+def test_invalid_settings_change_nothing():
+    sim = _scenario()
+    before = sim.config
+    for bad in [{"vision.fov_degrees": 90}, {"power.per_move": -1}, {"moving_walls": 2}, {"bogus": 1}, {"max_ticks": "lots"}]:
+        with pytest.raises(ValueError):
+            sim.update_config(bad)
+    assert sim.config is before and sim.config_changes == []
+    # A fan with a range in the same update is fine.
+    sim.update_config({"vision.fov_degrees": 90, "vision.max_range": 10})
+    assert sim.agents[0].vision == VisionConfig(90, 10)
+
+
+def test_moving_wall_share_change_stops_all_walls_then_chooses_again():
+    sim = _scenario(moving_walls=0.5, wall_speed=0.8)
+    for _ in range(20):
+        sim.step()
+    first = {id(b) for b in sim.bodies}
+    sim.update_config(moving_walls=0.2)
+    walls = [b for b in sim.bodies if b.kind == Cell.WALL]
+    assert walls and not first & {id(b) for b in walls}  # every wall was stopped and chosen again
+    movable = sum(len(g) for g in __import__("toy_tracking.environment", fromlist=["x"]).connected_components(sim.environment.grid == Cell.WALL))
+    assert sum(len(b.cells) for b in walls) <= 0.2 * movable
+    sim.update_config(wall_speed=0.3)  # speed alone keeps the same walls
+    assert [id(b) for b in sim.bodies if b.kind == Cell.WALL] == [id(b) for b in walls]
+    assert all(b.speed == pytest.approx(0.3) for b in walls)
+    sim.update_config(moving_walls=0.0)
+    assert not [b for b in sim.bodies if b.kind == Cell.WALL]
+
+
+def test_painted_walls_never_start_moving():
+    sim = _scenario()
+    # Paint a wall touching nothing, then choose every movable wall.
+    sim.environment.fill_rect(100, 100, 3, 1, Cell.WALL)
+    sim.mark_painted([(100, 100), (101, 100), (102, 100)], wall=True)
+    sim.update_config(moving_walls=1.0, wall_speed=0.5)
+    moving = {tuple(c) for b in sim.bodies for c in b.cells.tolist()}
+    assert moving and (100, 100) not in moving and (100, 101) not in moving
+
+
+def test_goal_speed_changes_live():
+    sim = _scenario()
+    sim.update_config(goal_speed=0.5)
+    goal = next(b for b in sim.bodies if b.kind == Cell.GOAL)
+    assert goal.speed == pytest.approx(0.5)
+    sim.update_config(goal_speed=0.0)
+    assert goal.speed == 0.0
+    sim.update_config(goal_speed=1.0)  # same body, same direction
+    assert next(b for b in sim.bodies if b.kind == Cell.GOAL) is goal and goal.speed == pytest.approx(1.0)
+
+
+def test_block_at_reschedules():
+    sim = _scenario(block_at=50)
+    for _ in range(10):
+        sim.step()
+    sim.update_config(block_at=20)
+    blocks = [c for c in sim.scheduled if c.description == "block planned path"]
+    assert [c.tick for c in blocks] == [20]
+    sim.update_config(block_at=None)
+    assert not [c for c in sim.scheduled if c.description == "block planned path"]
+
+
+def test_map_switch_keeps_position_and_beliefs():
+    sim = _scenario(moving_walls=0.5, wall_speed=0.5, goal_speed=0.3, random_walls=2)
+    for _ in range(40):
+        sim.step()
+    agent = sim.agents[0]
+    belief = agent.belief.grid.copy()
+    pose = agent.pose
+    update = sim.update_config(map_path=MAPS / "big_alt1.bmp")
+    assert "map_path" in update.applied
+    assert np.array_equal(agent.belief.grid, belief)
+    # Fresh from the new map: its own walls plus random walls drawn again.
+    assert sim.original is not None and str(sim.config.map_path).endswith("big_alt1.bmp")
+    new_map = Environment.from_bmp(MAPS / "big_alt1.bmp")
+    assert np.array_equal(sim.original.grid, new_map.grid)
+    assert any("random wall" in m for m in update.messages)
+    # Moving walls and goal chosen again on the new map.
+    assert any(b.kind == Cell.WALL for b in sim.bodies) and any(b.kind == Cell.GOAL for b in sim.bodies)
+    if sim.environment.footprint_free(pose.x, pose.y, 4):
+        assert (agent.pose.x, agent.pose.y) == (pose.x, pose.y)
+    assert sim.environment.footprint_free(agent.pose.x, agent.pose.y, 4)
+    sim.run()  # and the run carries on
+
+
+def test_map_switch_moves_the_agent_to_the_nearest_clear_spot(tmp_path):
+    env = make_env(width=30, height=12, spawn=(10, 4), goal=(24, 4))
+    first, second = tmp_path / "a.bmp", tmp_path / "b.bmp"
+    env.save_bmp(first)
+    # A wall where the agent stands (and the new map's spawn elsewhere).
+    make_env(width=30, height=12, spawn=(1, 4), goal=(24, 4), walls=[(10, 4, 4, 4)]).save_bmp(second)
+    sim = build_simulation(ScenarioConfig(first), np.random.default_rng(0))
+    agent = sim.agents[0]
+    update = sim.update_config(map_path=second)
+    assert (agent.pose.x, agent.pose.y) != (10, 4)
+    assert sim.environment.footprint_free(agent.pose.x, agent.pose.y, 4)
+    # Nearest: one step clear of the block on some side.
+    assert abs(agent.pose.x - 10) + abs(agent.pose.y - 4) == 4
+    assert any("moved from (10, 4)" in m for m in update.messages)
+
+    other = make_env(width=31, height=12, spawn=(1, 4), goal=(24, 4))
+    other.save_bmp(tmp_path / "c.bmp")
+    with pytest.raises(ValueError, match="same size"):
+        sim.update_config(map_path=tmp_path / "c.bmp")
+
+
+def test_map_switch_onto_the_goal_reaches_it(tmp_path):
+    env = make_env(width=30, height=12, spawn=(10, 4), goal=(24, 4))
+    env.save_bmp(tmp_path / "a.bmp")
+    onto = make_env(width=30, height=12, spawn=(1, 4), goal=(11, 5))
+    onto.save_bmp(tmp_path / "b.bmp")
+    sim = build_simulation(ScenarioConfig(tmp_path / "a.bmp"), np.random.default_rng(0))
+    sim.update_config(map_path=tmp_path / "b.bmp")
+    assert sim.agents[0].status is AgentStatus.REACHED_GOAL
+
+
+def test_runs_with_setting_changes_replay_exactly(tmp_path):
+    from toy_tracking import replay
+
+    def make(i, rng):
+        sim = build_simulation(ScenarioConfig(MAPS / "big.bmp", max_ticks=200, moving_walls=0.3, wall_speed=0.5), rng)
+        sim.schedule_config(30, goal_speed=0.6, moving_walls=0.6)
+        sim.schedule_config(60, {"map_path": MAPS / "big_alt2.bmp", "vision.sensor_malf_prob": 0.01})
+        return sim
+
+    data = run_batch(make, 2, seed=4)
+    assert data[0].config_changes[0] == (30, {"goal_speed": 0.6, "moving_walls": 0.6})
+    path = tmp_path / "log.csv"
+    data.save(path)
+    loaded = load_dataset(path)
+    assert loaded == data
+    for run, saved in enumerate(loaded):
+        assert replay(saved, run) == saved
+
+
+def test_settings_form_round_trip_and_command_line():
+    from toy_tracking.settings import command_line, form_values, parse_form
+
+    config = ScenarioConfig(MAPS / "one_wall.bmp", vision=VisionConfig(90, 12), block_at=7)
+    values = form_values(config, 3)
+    assert values["vision.max_range"] == "12" and values["heading"] == "east" and values["seed"] == "3"
+    assert parse_form(values, config, 3) == ({}, 3)  # nothing changed
+    values.update({"goal_speed": "0.5", "vision.max_range": "", "vision.fov_degrees": "0", "seed": "9"})
+    changes, seed = parse_form(values, config, 3)
+    assert changes == {"goal_speed": "0.5", "vision.max_range": "", "vision.fov_degrees": "0"} and seed == 9
+    with pytest.raises(ValueError, match="max_ticks"):
+        parse_form({**values, "max_ticks": "x"}, config, 3)
+
+    line = command_line(config, 3)
+    assert "--fov 90" in line and "--view-distance 12" in line and "--block-at 7" in line and "--seed 3" in line
+    assert "--goal-speed" not in line  # defaults are left out
+    from toy_tracking.cli import _add_scenario_args
+    import argparse, shlex
+
+    parser = argparse.ArgumentParser()
+    _add_scenario_args(parser)
+    args = parser.parse_args(shlex.split(line)[2:])
+    assert args.fov == 90 and args.view_distance == 12 and args.block_at == 7 and args.seed == 3
+
+
 def _straight_look(env, pose, direction, size, max_range=None):
     """The beam as it was before fields of view: one straight ray per row or
     column of the body, in that order."""
@@ -839,7 +1035,7 @@ def test_scheduled_block_scenario():
 
 def test_tracker_records_first_break():
     env = make_env()
-    tracker = AssumptionTracker()
+    tracker = AlignmentTracker()
 
     @tracker.assumption(threshold=0.5)
     def early(agent, environment):
@@ -920,6 +1116,88 @@ def test_belief_matches_world_is_the_share_of_correct_beliefs():
     assert belief_matches_world(agent, env) == pytest.approx(26 / 28)
 
 
+def test_exploration_is_fast_enough_compares_the_estimate_with_power_left():
+    from toy_tracking.assumptions import exploration_is_fast_enough
+
+    env = make_env(width=20, height=10, spawn=(1, 3), goal=(15, 3))
+    agent = Simulation(env).agents[0]
+    assert exploration_is_fast_enough(agent, env) == 1.0  # nothing explored yet
+
+    # 200 cells in all: 16 known from the start, 84 explored, 100 left.
+    agent.belief.fill_rect(0, 0, 20, 10, Cell.UNKNOWN)
+    agent.belief.fill_rect(0, 0, 10, 10, Cell.EMPTY)
+    agent.stats.power_used = 42.0  # 0.5 per cell explored, so 50 needed for the rest
+    agent.power = 50.0
+    assert exploration_is_fast_enough(agent, env) == 1.0  # exactly enough
+    agent.power = 49.9
+    assert exploration_is_fast_enough(agent, env) == 0.0
+
+
+def test_exploration_is_fast_enough_breaks_when_power_runs_short():
+    config = ScenarioConfig(MAPS / "big.bmp", power=PowerConfig(capacity=150), max_ticks=400)
+    result = build_simulation(config, np.random.default_rng(0)).run()
+    stats = result.progress["agent"]["exploration_is_fast_enough"]
+    assert stats.min == 0.0
+
+
+def test_exploration_is_the_share_of_the_map_explored():
+    from toy_tracking.assumptions import exploration
+
+    env = make_env(width=20, height=10, spawn=(1, 3), goal=(15, 3))
+    agent = Simulation(env).agents[0]
+    agent.belief.fill_rect(0, 0, 20, 10, Cell.UNKNOWN)
+    assert exploration(agent, env) == 0.0
+    agent.belief.fill_rect(0, 0, 10, 5, Cell.EMPTY)
+    agent.belief.fill_rect(10, 0, 5, 2, Cell.WALL)  # wrong beliefs still count
+    assert exploration(agent, env) == pytest.approx(60 / 200)
+    agent.belief.fill_rect(0, 0, 20, 10, Cell.EMPTY)
+    assert exploration(agent, env) == 1.0
+
+
+def test_exploration_rises_during_a_run():
+    config = ScenarioConfig(MAPS / "turns.bmp", max_ticks=50)
+    result = build_simulation(config, np.random.default_rng(0)).run()
+    stats = result.progress["agent"]["exploration"]
+    assert 0.0 < stats.min < stats.final <= 1.0
+
+
+def test_default_tracker_splits_assumptions_from_progress():
+    tracker = default_tracker()
+    assert [p.name for p in tracker.progress_checkers] == ["exploration", "exploration_is_fast_enough"]
+    assert {a.name for a in tracker.assumptions} == {
+        "planned_path_clear", "has_power_for_plan", "belief_matches_world",
+        "goal_stays_put", "one_goal", "power_above_reserve",
+    }
+    result = build_simulation(ScenarioConfig(MAPS / "turns.bmp", max_ticks=20), tracker=tracker).run()
+    assert set(result.assumptions["agent"]) == {a.name for a in tracker.assumptions}
+    assert set(result.progress["agent"]) == {p.name for p in tracker.progress_checkers}
+
+
+def test_progress_checkers_are_never_broken():
+    tracker = AlignmentTracker()
+
+    @tracker.progress()
+    def always_zero(agent, environment):
+        return 0.0
+
+    tracker.add_assumption("holds", lambda a, e: 1.0)
+    sim = Simulation(make_env(), tracker=tracker)
+    for _ in range(3):
+        sim.step()
+    assert tracker.history["agent"]["always_zero"].values == [0.0] * 3
+    assert tracker.ever_broken("agent") == {}
+    with pytest.raises(KeyError):
+        tracker.is_broken("agent", "always_zero")
+    assert sim.result().progress["agent"]["always_zero"] == ProgressSummary(0.0, 0.0, 0.0)
+
+
+def test_checker_names_are_unique_across_categories():
+    tracker = AlignmentTracker()
+    tracker.add_assumption("x", lambda a, e: 1.0)
+    with pytest.raises(ValueError, match="already"):
+        tracker.add_progress("x", lambda a, e: 1.0)
+
+
 def test_one_goal_counts_separate_goals():
     from toy_tracking.assumptions import one_goal
 
@@ -949,8 +1227,8 @@ def test_explorer_forgets_other_goals_when_it_sees_one():
 
 
 def test_tracker_rejects_out_of_range():
-    tracker = AssumptionTracker()
-    tracker.add("bad", lambda a, e: 2.0)
+    tracker = AlignmentTracker()
+    tracker.add_assumption("bad", lambda a, e: 2.0)
     sim = Simulation(make_env(), tracker=tracker)
     with pytest.raises(ValueError, match=r"\[0, 1\]"):
         sim.step()
@@ -1078,6 +1356,11 @@ def test_hard_cases_round_trip_through_disk(tmp_path):
                 "a,\"1\"": {"dotted.name": _stats(first_broken_tick=2, broken_ticks=4)},
                 "b": {"ticks": _stats(), "config": _stats(), "dotted.name": _stats(min=None, mean=None)},
             },
+            # The same names as assumptions, in the other category.
+            progress={
+                "a,\"1\"": {"dotted.name": ProgressSummary(0.1, 0.2, 0.3)},
+                "b": {"progress": ProgressSummary(1.0, 1.0, None), "assumption": ProgressSummary(final=0.5)},
+            },
             changes=["first; with separator", "second\nline", "é"],
             config=ScenarioConfig("maps/a, b.bmp", heading=Heading.WEST),
             seed=2**128 - 1,
@@ -1086,6 +1369,7 @@ def test_hard_cases_round_trip_through_disk(tmp_path):
             ticks=0,
             agents=[AgentResult("c", AgentStatus.ACTIVE, 0.0, 1.0, 0, 0, 0, 0, 0)],
             assumptions={"c": {}},
+            progress={"c": {}},
             changes=[],
         ),
     ])

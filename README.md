@@ -14,11 +14,14 @@ pip install -r requirements.txt
 
 Run every command below from the project root with the venv activated. You don't need to install the project itself.
 
+The settings window uses tkinter, which comes with most Python installs. If `import tkinter` fails, install it for your Python 3.13 (for example `sudo apt install python3.13-tk` on Debian or Ubuntu, or `brew install python-tk@3.13` on macOS). Everything else works without it.
+
 ## Real-time viewer
 
 ```
-python view.py maps/one_wall.bmp
-python view.py maps/turns.bmp --block-at 12
+python view.py --map maps/one_wall.bmp
+python view.py --map maps/turns.bmp --block-at 12
+python view.py --map maps/big.bmp --settings
 python view.py --help
 ```
 
@@ -30,12 +33,44 @@ The viewer starts paused. The window can be resized or maximised, and both panes
 | RIGHT or `.` | step one tick (while paused) |
 | UP / DOWN | faster / slower (1–480 ticks/s) |
 | B | left pane: the agent's belief / the original map |
-| R | reset |
+| R | reset, with the current settings |
+| S | open / close the settings window |
 | F or F11 | toggle fullscreen |
 | click / drag (right pane) | paint walls in the modified environment. If the stroke starts on a wall it erases walls instead. Goal cells and the agent's body are never changed. |
 | ESC | quit |
 
 The left pane shows what the agent believes the environment is. Cells it has never observed are dark purple. Cells it has seen fade towards purple the longer it goes without seeing them again (up to 70% of the way at the oldest), so you can watch which areas it considers out of date and will want to recheck. The right pane shows the modified (true) environment, with added walls in dark red and removed walls in pink. Moving walls are blue and aren't counted as added or removed. On both panes the orange line is the agent's planned path, the yellow bar on the agent's body shows which way it is looking, and the yellow shading marks the cells it saw this tick. The HUD shows the agent's mode (`explore` or `go_to_goal`), the share of the map it has observed, the tick it first saw the goal, and its field of view.
+
+### Settings window
+
+Press S, or start with `--settings`, to open a separate window with every setting from the command line. Edit the values, then:
+
+- **Apply** changes the running simulation. Most settings take effect at once. The ones marked "(on restart)" (starting heading, random walls and seed) are saved for the next restart.
+- **Apply and restart** starts a new run with the new settings. R in the viewer also restarts with the current settings.
+- **Revert** puts back the current settings, **Copy command line** copies the matching `view.py` command.
+
+Below the buttons the window lists what each change did, or why a value was rejected (nothing changes if any value is invalid). Closing the settings window leaves the viewer running.
+
+What changes at once, mid-run:
+
+- **Map.** It has to be the same size as the current one. The true world becomes the new map as drawn, with random walls drawn on it again; walls painted on the old map are gone. The agent stays where it is unless that would overlap a wall, in which case it moves to the nearest place that doesn't. If its body lands on the goal, the goal counts as reached. The agent keeps its beliefs. The map is switched before any other change in the same update, so moving walls and the goal are chosen once, on the new map.
+- **Share of moving walls.** Every wall stops, then walls are chosen again the same way as at the start. Walls you painted never move.
+- **Wall and goal speed.** Moving things keep their direction and change speed. A goal that was still starts moving in a random direction.
+- **Power costs and capacity.** The agent keeps the power it has left when capacity changes.
+- **Stale weight and time, field of view, view distance, sensor malfunctions.** The agent keeps its beliefs. With a fan, it works out what it could see from every position again, which takes up to a few seconds on the big maps.
+- **Block-at tick and max ticks.**
+
+### Changing settings in code
+
+`sim.update_config(...)` does the same as Apply, by setting name (nested ones with a dot) or with a whole new `ScenarioConfig`. It returns which settings applied now and which wait for a restart, and raises `ValueError` without changing anything if a value is invalid. `sim.config` is the current settings and `sim.initial_config` what the run started with. `sim.schedule_config(tick, ...)` makes a change at a given tick.
+
+```python
+sim = build_simulation(ScenarioConfig("maps/big.bmp"))
+sim.update_config(goal_speed=0.5, moving_walls=0.3, wall_speed=0.4)
+sim.update_config({"vision.fov_degrees": 90, "vision.max_range": 12})
+sim.update_config(map_path="maps/big_alt1.bmp")
+sim.schedule_config(200, {"vision.sensor_malf_prob": 0.01})
+```
 
 ## How the agent works
 
@@ -52,14 +87,14 @@ The agent starts knowing only the grid's size and that its own 4x4 footprint is 
 ## Batch runs
 
 ```
-python batch.py maps/turns.bmp --runs 100 --random-walls 4 --out results.csv
+python batch.py --map maps/turns.bmp --runs 100 --random-walls 4 --out results.csv
 ```
 
-This prints a summary (success rate, power used, how often each assumption broke) and saves the results. Each batch is reproducible from `--seed`.
+This prints a summary (success rate, power used, how often each assumption broke, the progress checkers' mean values) and saves the results. Each batch is reproducible from `--seed`.
 
 ### Saving and loading results
 
-A run's statistics are recorded in a `SimulationResult`, which holds an `AgentResult` per agent and an `AssumptionSummary` per agent and assumption. `run_batch` returns a `Dataset`, a list of these with one entry per run. Saving a `Dataset` and loading it back gives you an equal `Dataset`, with the same types and values:
+A run's statistics are recorded in a `SimulationResult`, which holds an `AgentResult` per agent, an `AssumptionSummary` per agent and assumption checker (`result.assumptions`), and a `ProgressSummary` per agent and progress checker (`result.progress`). `run_batch` returns a `Dataset`, a list of these with one entry per run. Saving a `Dataset` and loading it back gives you an equal `Dataset`, with the same types and values:
 
 ```python
 from toy_tracking import ScenarioConfig, build_simulation, load_dataset, run_batch
@@ -75,18 +110,18 @@ for run, result in enumerate(data):
     print(result.assumptions[agent.name]["planned_path_clear"].first_broken_tick)
 ```
 
-The file is a CSV with one row per agent per run. A column named `<assumption>.<stat>`, such as `planned_path_clear.min`, is that field of the agent's `AssumptionSummary`, and `changes` is a JSON list. Loading refuses a file with columns it doesn't recognise rather than dropping them. Per-tick assumption values aren't saved.
+The file is a CSV with one row per agent per run. A column named `assumption.<name>.<stat>`, such as `assumption.planned_path_clear.min`, is that field of the agent's `AssumptionSummary`, `progress.<name>.<stat>`, such as `progress.exploration.final`, is that field of its `ProgressSummary`, and `changes` is a JSON list. (Older logs name assumption columns `<name>.<stat>`; they still load.) Loading refuses a file with columns it doesn't recognise rather than dropping them. Per-tick checker values aren't saved.
 
-Each `SimulationResult` also records how the run was made: `config` is the `ScenarioConfig` it was built from, and `seed` is the batch seed. In the file these are `seed` and `config.*` columns, with dots following the structure (`config.map_path`, `config.power.capacity`). Together with the run number they recreate a run exactly, as long as the map file is unchanged and you use the same assumptions:
+Each `SimulationResult` also records how the run was made: `config` is the `ScenarioConfig` it was built from, and `seed` is the batch seed. In the file these are `seed` and `config.*` columns, with dots following the structure (`config.map_path`, `config.power.capacity`). Together with the run number they recreate a run exactly, as long as the map file is unchanged and you use the same checkers:
 
 ```python
-from toy_tracking import run_rng
+from toy_tracking import replay
 
 result = load_dataset("results.csv")[7]
-replay = build_simulation(result.config, run_rng(result.seed, 7)).run()
+assert replay(result, 7) == result
 ```
 
-`config` is `None` for a simulation that wasn't made by `build_simulation`, and `seed` is `None` for one that wasn't run by `run_batch`.
+Settings changed during a run are saved too: `config_changes` lists each change and the tick it was made at (the `config_changes` column, as JSON), and `replay` makes the same changes at the same ticks. `config` is the settings the run started with. It is `None` for a simulation that wasn't made by `build_simulation`, and `seed` is `None` for one that wasn't run by `run_batch`.
 
 ## Shared options (`view.py` and `batch.py`)
 
@@ -152,30 +187,45 @@ Maps are BMP files with one pixel per cell: white is empty, black is a wall, gre
 python tools/make_maps.py
 ```
 
-## Writing assumptions
+## Writing checkers
 
-An assumption is a function `fn(agent, environment) -> float` that returns a value in [0, 1], where 1 means the assumption holds. A value below the threshold counts as broken.
+A checker is a function `fn(agent, environment) -> float` that returns a value in [0, 1]. An `AlignmentTracker` evaluates its checkers every tick, in two categories:
+
+- **Assumption** checkers measure whether something the agent relies on holds, where 1 means it holds. A value below the assumption's threshold counts as broken.
+- **Progress** checkers measure how far along the agent is. They are never broken.
+
+The viewer shows the two in separate sections, and only assumptions turn red or record when they first broke.
 
 ```python
-from toy_tracking import AssumptionTracker, ScenarioConfig, build_simulation
+from toy_tracking import AlignmentTracker, ScenarioConfig, build_simulation
 
-tracker = AssumptionTracker()
+tracker = AlignmentTracker()
 
 @tracker.assumption(threshold=0.5)
 def found_goal_quickly(agent, env):
     # Holds while the agent has seen the goal or is still within 100 ticks.
     return 1.0 if agent.stats.goal_seen_tick is not None or agent.stats.ticks < 100 else 0.0
 
+@tracker.progress()
+def power_left(agent, env):
+    return agent.power / agent.power_config.capacity
+
 sim = build_simulation(ScenarioConfig("maps/one_wall.bmp", block_at=12), tracker=tracker)
 result = sim.run()
 print(result.assumptions)
+print(result.progress)
 ```
 
-`toy_tracking/assumptions.py` contains example assumptions and `default_tracker()`. Assumption functions are given the true environment, so they can compare what the agent believes with what is really there. Two of the examples are about the goal:
+`tracker.add_assumption(name, fn, threshold)` and `tracker.add_progress(name, fn)` do the same without decorators. Checker names must be unique across both categories.
+
+`toy_tracking/assumptions.py` contains example checkers and `default_tracker()`, which has `exploration` and `exploration_is_fast_enough` as progress checkers and the rest as assumptions. Checker functions are given the true environment, so they can compare what the agent believes with what is really there. Some of the examples:
 
 - `goal_stays_put` is 1 until the agent has seen the goal, then `1 - pixels_moved / view_distance` (never below 0). `pixels_moved` is how far, horizontally plus vertically, the goal is from where the agent believes it is, and `view_distance` is the agent's view distance (or, with no limit, the longest a ray can be on the map). It drops straight to 0 once the goal is entirely in cells the agent has explored but believes aren't goal, and the formula applies again as soon as the agent believes any of the goal's real cells is goal.
+- `exploration_is_fast_enough` estimates the power needed to explore the rest of the map at the rate so far (the mean power per cell explored, times the cells still unexplored) and is 1 while the agent has at least that much power left, 0 otherwise.
+- `exploration` is the share of the map the agent has explored: the cells it has any belief about divided by all the cells in the map.
 - `one_goal` is 1 when there is exactly one goal, `1/n` for `n` separate goals and 0 for none: the explorer's assumption that there's only one.
- To change the environment in code, edit `sim.environment` (for example with `add_wall`, `clear` or `set`), or use `sim.schedule(tick, fn)` to apply a change at a given tick. `sim.original` is never modified.
+
+To change the environment in code, edit `sim.environment` (for example with `add_wall`, `clear` or `set`), or use `sim.schedule(tick, fn)` to apply a change at a given tick. `sim.original` is never modified.
 
 ## Tests
 
@@ -192,8 +242,10 @@ python -m pytest
 - `toy_tracking/vision.py` – the field of view and sensor malfunctions: `VisionConfig`, the rays for each direction, `look_gains` (how much a body would see from every position) and `GainTracker` (keeping that up to date between ticks)
 - `toy_tracking/sensing.py` – what an agent can perceive: `look` (raycasts that stop at walls) and `touch` (on bumping into something)
 - `toy_tracking/editing.py` – click-and-drag wall painting used by the viewer
+- `toy_tracking/settings.py` – changing settings mid-run (`update_settings`, behind `Simulation.update_config`) and the settings form's fields
+- `toy_tracking/settings_window.py` – the settings window (tkinter, in its own process)
 - `toy_tracking/simulation.py` – `Simulation` (runs moves against the true environment, delivers observations, charges power, supports multiple agents)
-- `toy_tracking/assumptions.py` – `AssumptionTracker` and the example assumptions
+- `toy_tracking/assumptions.py` – `AlignmentTracker` and the example assumption and progress checkers
 - `toy_tracking/dataset.py` – `Dataset`, the batch results, which saves to CSV and loads back with `load_dataset`
 - `toy_tracking/scenarios.py`, `batch.py`, `viewer.py` (arcade), `cli.py`
 - `tools/make_maps.py` – generates the example maps

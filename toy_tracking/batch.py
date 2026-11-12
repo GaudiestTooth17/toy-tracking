@@ -7,7 +7,9 @@ from statistics import mean
 
 import numpy as np
 
+from .assumptions import AlignmentTracker
 from .dataset import Dataset
+from .scenarios import build_simulation
 from .simulation import Simulation, SimulationResult
 
 SimulationFactory = Callable[[int, np.random.Generator], Simulation]
@@ -16,6 +18,24 @@ SimulationFactory = Callable[[int, np.random.Generator], Simulation]
 def run_rng(seed: int, run: int) -> np.random.Generator:
     """The generator :func:`run_batch` gave run number ``run``."""
     return np.random.default_rng(np.random.SeedSequence(seed, spawn_key=(run,)))
+
+
+def replay(result: SimulationResult, run: int, tracker: AlignmentTracker | None = None) -> SimulationResult:
+    """Run number ``run`` of a batch again from its saved settings, seed and
+    mid-run setting changes. With the same map files and assumptions, the
+    result equals the saved one."""
+    if result.config is None or result.seed is None:
+        raise ValueError("Replaying needs the run's settings and seed")
+    sim = build_simulation(result.config, run_rng(result.seed, run), tracker)
+    pending = list(result.config_changes)
+    while True:
+        while pending and pending[0][0] <= sim.tick:
+            sim.update_config(pending.pop(0)[1])
+        if not sim.step():
+            break
+    out = sim.result()
+    out.seed = result.seed
+    return out
 
 
 def run_batch(
@@ -71,4 +91,14 @@ def summarize(results: Dataset) -> str:
         broken = [t for t in firsts if t is not None]
         first = f"{mean(broken):.1f}" if broken else "-"
         lines.append(f"  {name}: {len(broken) / len(firsts):.1%}, {first}")
+    progress = list(dict.fromkeys(n for r in results for per in r.progress.values() for n in per))
+    if progress:
+        lines.append("progress (mean final value, mean minimum):")
+    for name in progress:
+        stats = [per[name] for r in results for per in r.progress.values() if name in per]
+        finals = [s.final for s in stats if s.final is not None]
+        minima = [s.min for s in stats if s.min is not None]
+        final = f"{mean(finals):.5f}" if finals else "-"
+        minimum = f"{mean(minima):.5f}" if minima else "-"
+        lines.append(f"  {name}: {final}, {minimum}")
     return "\n".join(lines)

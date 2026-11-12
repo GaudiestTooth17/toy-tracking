@@ -13,7 +13,8 @@ Controls:
     UP / =      faster
     DOWN / -    slower
     B           toggle left pane: agent belief / original map
-    R           reset
+    R           reset (with the current settings)
+    S           open / close the settings window
     F           toggle fullscreen
     drag        paint walls in the modified environment; starting on a
                 wall erases instead
@@ -23,7 +24,8 @@ Controls:
 from __future__ import annotations
 
 import itertools
-from collections.abc import Callable
+from multiprocessing.connection import Connection
+from multiprocessing.process import BaseProcess
 
 import arcade
 import numpy as np
@@ -32,6 +34,8 @@ from PIL import Image
 from .agent import Agent, Heading
 from .editing import WallBrush
 from .environment import PALETTE, Cell, Environment
+from .scenarios import ScenarioConfig, build_simulation
+from .settings import command_line, form_values, parse_form, with_changes
 from .simulation import Simulation
 
 SPEEDS = [1, 2, 5, 10, 20, 30, 60, 120, 240, 480]
@@ -50,6 +54,7 @@ TEXT = (230, 230, 230)
 MUTED = (150, 155, 165)
 OK = (90, 200, 120)
 BAD = (235, 85, 85)
+PROGRESS = (90, 150, 230)
 ADDED_WALL = (150, 30, 30)
 REMOVED_WALL = (255, 190, 190)
 MOVING_WALL = (70, 100, 170)
@@ -65,16 +70,21 @@ MAX_STALE_FADE = 0.7
 class SimulationViewer(arcade.Window):
     def __init__(
         self,
-        make_simulation: Callable[[], Simulation],
+        config: ScenarioConfig,
+        seed: int | None = 0,
         cell_size: int | None = None,
         start_paused: bool = True,
         title: str = "Toy tracking",
+        settings: bool = False,
     ):
-        self.make_simulation = make_simulation
-        self.sim = make_simulation()
+        # The settings and seed the next restart uses; the settings window
+        # changes them.
+        self.scenario = config
+        self.seed = seed
+        self.sim = self._build()
         env = self.sim.original
 
-        n_lines = 4 + len(self.sim.agents) * (1 + len(self.sim.tracker.assumptions))
+        n_lines = 4 + len(self.sim.agents) * (1 + self._tracker_lines())
         self.hud_h = n_lines * LINE_H + MARGIN
         # Window height used by everything except the panes.
         self.chrome_h = self.hud_h + TITLE_H + 2 * MARGIN
@@ -97,7 +107,9 @@ class SimulationViewer(arcade.Window):
         self._texture_ids = itertools.count()
         self._texts: dict[str, arcade.Text] = {}
         self._brush: WallBrush | None = None
-        self._moving_start = self._moving_wall_mask()
+        self._settings: tuple[BaseProcess, Connection] | None = None
+        if settings:
+            self.toggle_settings()
 
     # ----------------------------------------------------------------- layout
     def _default_cell(self) -> float:
@@ -134,6 +146,7 @@ class SimulationViewer(arcade.Window):
         return SPEEDS[self.speed_idx]
 
     def on_update(self, delta_time: float) -> None:
+        self._poll_settings()
         if self.paused or self.sim.done:
             self._acc = 0.0
             return
@@ -148,20 +161,102 @@ class SimulationViewer(arcade.Window):
         if steps == MAX_STEPS_PER_FRAME:
             self._acc = 0.0
 
+    def _build(self) -> Simulation:
+        return build_simulation(self.scenario, np.random.default_rng(self.seed))
+
     def reset(self) -> None:
         self._brush = None
         self._view_textures.clear()
-        self.sim = self.make_simulation()
-        self._moving_start = self._moving_wall_mask()
+        self.sim = self._build()
+        self._layout(self.width, self.height)  # the map may be a different size
         self._acc = 0.0
+        self._send_settings("Restarted.")
 
-    def _moving_wall_mask(self) -> np.ndarray:
-        """Cells currently covered by moving walls."""
-        mask = np.zeros(self.sim.environment.grid.shape, bool)
+    def _moving_wall_masks(self) -> tuple[np.ndarray, np.ndarray]:
+        """Cells moving walls cover now, and cells they covered when they
+        started moving."""
+        now = np.zeros(self.sim.environment.grid.shape, bool)
+        start = np.zeros(self.sim.environment.grid.shape, bool)
         for body in self.sim.bodies:
             if body.kind == Cell.WALL and body.alive:
-                mask[body.cells[:, 0], body.cells[:, 1]] = True
-        return mask
+                now[body.cells[:, 0], body.cells[:, 1]] = True
+                start[body.origin[:, 0], body.origin[:, 1]] = True
+        return now, start
+
+    # --------------------------------------------------------------- settings
+    def toggle_settings(self) -> None:
+        """Open the settings window, or close it if it's open."""
+        if self._settings is not None:
+            self._close_settings()
+            return
+        from .settings_window import open_settings_window  # needs tkinter
+
+        self._settings = open_settings_window()
+        self._send_settings("Edit the settings and press Apply (or Apply and restart).")
+
+    def _close_settings(self) -> None:
+        if self._settings is None:
+            return
+        process, conn = self._settings
+        self._settings = None
+        try:
+            conn.send({"type": "close"})
+        except (EOFError, OSError):
+            pass
+        process.join(timeout=2)
+        if process.is_alive():
+            process.terminate()
+
+    def _send_settings(self, status: str = "", error: bool = False) -> None:
+        if self._settings is None:
+            return
+        config = self.sim.config or self.scenario
+        try:
+            self._settings[1].send(
+                {
+                    "type": "state",
+                    "values": form_values(config, self.seed),
+                    "status": status,
+                    "error": error,
+                    "command": command_line(config, self.seed),
+                }
+            )
+        except (EOFError, OSError):
+            self._settings = None
+
+    def _poll_settings(self) -> None:
+        if self._settings is None:
+            return
+        try:
+            while self._settings is not None and self._settings[1].poll():
+                message = self._settings[1].recv()
+                if message.get("type") == "apply":
+                    self._apply_settings(message["values"], message.get("restart", False))
+        except (EOFError, OSError):
+            self._settings = None  # the window was closed
+
+    def _apply_settings(self, values: dict[str, str], restart: bool) -> None:
+        config = self.sim.config or self.scenario
+        try:
+            changes, seed = parse_form(values, config, self.seed)
+            if restart:
+                self.scenario = with_changes(config, changes)
+                self.seed = seed
+                self.reset()
+                return
+            update = self.sim.update_config(changes) if changes else None
+            self.scenario = self.sim.config
+            lines = list(update.messages) if update else []
+            if seed != self.seed:
+                self.seed = seed
+                lines.append(f"seed: {seed} (on restart)")
+            self._send_settings("\n".join(lines) or "Nothing changed.")
+        except ValueError as e:
+            self._send_settings(str(e), error=True)
+
+    def on_close(self) -> None:
+        self._close_settings()
+        super().on_close()
 
     # ------------------------------------------------------------------ input
     def on_key_press(self, symbol: int, modifiers: int) -> None:
@@ -178,6 +273,8 @@ class SimulationViewer(arcade.Window):
             self.show_belief = not self.show_belief
         elif symbol == k.R:
             self.reset()
+        elif symbol == k.S:
+            self.toggle_settings()
         elif symbol in (k.F, k.F11):
             self.set_fullscreen(not self.fullscreen)
         elif symbol == k.ESCAPE:
@@ -200,6 +297,7 @@ class SimulationViewer(arcade.Window):
         if self._brush is None:
             return
         verb = "added" if self._brush.mode == Cell.WALL else "removed"
+        self.sim.mark_painted(self._brush.cells, wall=self._brush.mode == Cell.WALL)
         changed = self._brush.end()
         self._brush = None
         if changed:
@@ -248,7 +346,7 @@ class SimulationViewer(arcade.Window):
             sim.environment,
             reference=sim.original,
             spawns=False,
-            moving=(self._moving_wall_mask(), self._moving_start) if sim.bodies else None,
+            moving=self._moving_wall_masks() if sim.bodies else None,
         )
         right_titles = ["Modified environment (truth)", "Truth"]
         for pane, titles in ((0, left_titles), (1, right_titles)):
@@ -358,7 +456,7 @@ class SimulationViewer(arcade.Window):
         rgba = np.zeros((env.height, env.width, 4), np.uint8)
         rgba[obs.ys, obs.xs] = FOV_COLOR
         texture = arcade.Texture(
-            Image.fromarray(rgba, "RGBA"), hash=f"view-{agent.name}-{next(self._texture_ids)}"
+            Image.fromarray(rgba), hash=f"view-{agent.name}-{next(self._texture_ids)}"
         )
         if cached is not None:
             try:
@@ -382,7 +480,7 @@ class SimulationViewer(arcade.Window):
         self._label(
             "help",
             "SPACE pause   RIGHT step   UP/DOWN speed   B belief   R reset   "
-            "F fullscreen   drag: paint/erase walls   ESC quit",
+            "S settings   F fullscreen   drag: paint/erase walls   ESC quit",
             x, y, MUTED, 10,
         )
         y -= LINE_H
@@ -414,6 +512,9 @@ class SimulationViewer(arcade.Window):
                 x, y, TEXT, 11,
             )
             history = sim.tracker.history.get(agent.name, {})
+            if sim.tracker.assumptions:
+                y -= LINE_H
+                self._label(f"sa-{agent.name}", "  Assumptions", x, y, MUTED, 10)
             for a in sim.tracker.assumptions:
                 y -= LINE_H
                 h = history.get(a.name)
@@ -425,7 +526,7 @@ class SimulationViewer(arcade.Window):
                     if h and h.first_broken_tick is not None
                     else ""
                 )
-                self._label(f"a-{agent.name}-{a.name}", f"  {a.name}", x, y, TEXT, 10)
+                self._label(f"a-{agent.name}-{a.name}", f"    {a.name}", x, y, TEXT, 10)
                 arcade.draw_lrbt_rectangle_filled(bar_x, bar_x + bar_w, y - 2, y + 10, (60, 63, 72))
                 arcade.draw_lrbt_rectangle_filled(bar_x, bar_x + bar_w * value, y - 2, y + 10, color)
                 threshold_x = bar_x + bar_w * a.threshold
@@ -435,6 +536,27 @@ class SimulationViewer(arcade.Window):
                     f"{value:.5f}  {suffix}",
                     bar_x + bar_w + 10, y, BAD if suffix else MUTED, 10,
                 )
+            if sim.tracker.progress_checkers:
+                y -= LINE_H
+                self._label(f"sp-{agent.name}", "  Progress", x, y, MUTED, 10)
+            for p in sim.tracker.progress_checkers:
+                y -= LINE_H
+                h = history.get(p.name)
+                value = h.latest if h and h.latest is not None else 0.0
+                self._label(f"p-{agent.name}-{p.name}", f"    {p.name}", x, y, TEXT, 10)
+                arcade.draw_lrbt_rectangle_filled(bar_x, bar_x + bar_w, y - 2, y + 10, (60, 63, 72))
+                arcade.draw_lrbt_rectangle_filled(bar_x, bar_x + bar_w * value, y - 2, y + 10, PROGRESS)
+                self._label(
+                    f"pv-{agent.name}-{p.name}", f"{value:.5f}", bar_x + bar_w + 10, y, MUTED, 10
+                )
+
+    def _tracker_lines(self) -> int:
+        """Lines per agent for the checkers: a heading for each category
+        that has any, then one line per checker."""
+        tracker = self.sim.tracker
+        return sum(
+            len(checkers) + 1 for checkers in (tracker.assumptions, tracker.progress_checkers) if checkers
+        )
 
     # ---------------------------------------------------------------- helpers
     def _label(
@@ -502,9 +624,9 @@ def _render(
         rgb[(env.grid != Cell.WALL) & (reference.grid == Cell.WALL) & ~start] = REMOVED_WALL
         if moving is not None:
             rgb[now] = MOVING_WALL
-    return Image.fromarray(rgb, "RGB").convert("RGBA")
+    return Image.fromarray(rgb).convert("RGBA")
 
 
-def run_viewer(make_simulation: Callable[[], Simulation], **kwargs) -> None:
-    SimulationViewer(make_simulation, **kwargs)
+def run_viewer(config: ScenarioConfig, seed: int | None = 0, **kwargs) -> None:
+    SimulationViewer(config, seed, **kwargs)
     arcade.run()

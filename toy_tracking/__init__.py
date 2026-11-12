@@ -14,8 +14,15 @@ from .agent import (
     plan_exploration,
     plan_path,
 )
-from .assumptions import Assumption, AssumptionSummary, AssumptionTracker, default_tracker
-from .batch import run_batch, run_rng, summarize
+from .assumptions import (
+    AlignmentTracker,
+    Assumption,
+    AssumptionSummary,
+    Progress,
+    ProgressSummary,
+    default_tracker,
+)
+from .batch import replay, run_batch, run_rng, summarize
 from .dataset import Dataset, load_dataset
 from .environment import AGENT_SIZE, Cell, Entity, Environment
 from .sensing import Observation, look, touch
@@ -30,9 +37,9 @@ __all__ = [
     "AgentResult",
     "AgentStatus",
     "ExplorerAgent",
+    "AlignmentTracker",
     "Assumption",
     "AssumptionSummary",
-    "AssumptionTracker",
     "Cell",
     "Dataset",
     "Entity",
@@ -44,6 +51,8 @@ __all__ = [
     "Observation",
     "Pose",
     "PowerConfig",
+    "Progress",
+    "ProgressSummary",
     "ScenarioConfig",
     "Simulation",
     "SimulationResult",
@@ -59,6 +68,7 @@ __all__ = [
     "random_walls",
     "look",
     "touch",
+    "replay",
     "run_batch",
     "run_rng",
     "summarize",

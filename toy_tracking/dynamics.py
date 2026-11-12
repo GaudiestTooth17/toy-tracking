@@ -45,10 +45,28 @@ class MovingBody:
     fx: float = 0.0
     fy: float = 0.0
     _members: set[tuple[int, int]] = field(default_factory=set, repr=False)
+    # The cells it covered when it started moving, and its direction in
+    # radians (kept so a body slowed to 0 can speed up the same way).
+    origin: np.ndarray = field(default=None, repr=False)
+    direction: float = 0.0
 
     def __post_init__(self):
         self.cells = np.asarray(self.cells, dtype=np.int64).reshape(-1, 2)
         self._members = set(map(tuple, self.cells.tolist()))
+        if self.origin is None:
+            self.origin = self.cells.copy()
+        if self.vx or self.vy:
+            self.direction = math.atan2(self.vy, self.vx)
+
+    @property
+    def speed(self) -> float:
+        return math.hypot(self.vx, self.vy)
+
+    def set_speed(self, speed: float) -> None:
+        """Change speed, keeping the current direction of travel."""
+        if self.vx or self.vy:
+            self.direction = math.atan2(self.vy, self.vx)
+        self.vx, self.vy = speed * math.cos(self.direction), speed * math.sin(self.direction)
 
     @property
     def alive(self) -> bool:
@@ -109,7 +127,11 @@ def random_velocity(rng: np.random.Generator, speed: float) -> tuple[float, floa
 
 
 def moving_walls(
-    env: Environment, rng: np.random.Generator, fraction: float, speed: float
+    env: Environment,
+    rng: np.random.Generator,
+    fraction: float,
+    speed: float,
+    exclude: np.ndarray | None = None,
 ) -> tuple[list[MovingBody], str]:
     """Pick walls to move and give each a random direction.
 
@@ -117,13 +139,16 @@ def moving_walls(
     touch the edge of the map (its boundary) never move. The others are
     taken in random order, each one chosen if the cells chosen so far plus
     its own stay within ``fraction`` of all the cells of walls that could
-    move. Returns the bodies and a description for the change log.
+    move. Walls containing any cell marked in ``exclude`` (such as walls
+    painted in the viewer) never move either. Returns the bodies and a
+    description for the change log.
     """
     h, w = env.grid.shape
     candidates = [
         g
         for g in connected_components(env.grid == Cell.WALL)
         if not ((g[:, 0] == 0) | (g[:, 0] == h - 1) | (g[:, 1] == 0) | (g[:, 1] == w - 1)).any()
+        and (exclude is None or not exclude[g[:, 0], g[:, 1]].any())
     ]
     available = sum(len(g) for g in candidates)
     target = fraction * available

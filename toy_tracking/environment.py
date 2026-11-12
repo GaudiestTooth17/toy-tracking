@@ -232,7 +232,7 @@ class Environment:
         if include_spawns:
             for s in self.spawns:
                 rgb[s.y : s.y + AGENT_SIZE, s.x : s.x + AGENT_SIZE] = SPAWN_COLOR
-        return Image.fromarray(rgb, "RGB")
+        return Image.fromarray(rgb)
 
     def save_bmp(self, path: str | Path) -> None:
         self.to_image().save(path, format="BMP")

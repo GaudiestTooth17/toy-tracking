@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from .agent import Heading, PowerConfig, plan_path
-from .assumptions import AssumptionTracker, default_tracker
+from .assumptions import AlignmentTracker, default_tracker
 from .environment import AGENT_SIZE, Cell, Environment
 from .dynamics import moving_goal, moving_walls
 from .simulation import Simulation, default_agents
@@ -93,13 +93,14 @@ class ScenarioConfig:
 def build_simulation(
     config: ScenarioConfig,
     rng: np.random.Generator | None = None,
-    tracker: AssumptionTracker | None = None,
+    tracker: AlignmentTracker | None = None,
 ) -> Simulation:
     """Load a map and apply the configured modifications to the true world.
     Agents start knowing nothing about either."""
     rng = rng if rng is not None else np.random.default_rng()
-    # Sensor noise gets its own stream, so it doesn't shift the draws below.
-    sensor_rng = rng.spawn(1)[0]
+    # Sensor noise and mid-run setting changes get their own streams, so they
+    # don't shift the draws below.
+    sensor_rng, settings_rng = rng.spawn(2)
     original = Environment.from_bmp(config.map_path)
     agents = default_agents(
         original,
@@ -116,6 +117,7 @@ def build_simulation(
         max_ticks=config.max_ticks,
         config=config,
         sensor_rng=sensor_rng,
+        settings_rng=settings_rng,
     )
     for desc in random_walls(sim.environment, rng, config.random_walls):
         sim.change_log.append(f"setup: {desc}")

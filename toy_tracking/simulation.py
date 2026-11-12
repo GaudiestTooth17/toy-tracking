@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .agent import Action, Agent, AgentStatus, ExplorerAgent, Heading, Move, Pose, PowerConfig
 import numpy as np
 
-from .assumptions import AssumptionSummary, AssumptionTracker
+from .assumptions import AlignmentTracker, AssumptionSummary, ProgressSummary
 from .dynamics import MovingBody
 from .environment import Environment
 from .sensing import look, touch
@@ -17,6 +17,7 @@ from .vision import VisionConfig
 
 if TYPE_CHECKING:
     from .scenarios import ScenarioConfig
+    from .settings import SettingsUpdate
 
 # May return a string describing what it did, which is added to the change log.
 ChangeFn = Callable[["Simulation"], str | None]
@@ -27,6 +28,8 @@ class ScheduledChange:
     tick: int
     apply: ChangeFn
     description: str = ""
+    # Settings changes log themselves, so they skip the generic log line.
+    logged: bool = True
 
 
 @dataclass
@@ -52,13 +55,18 @@ class AgentResult:
 class SimulationResult:
     ticks: int
     agents: list[AgentResult]
-    # assumptions[agent_name][assumption_name]
+    # assumptions[agent_name][assumption_name]: the assumption checkers.
     assumptions: dict[str, dict[str, AssumptionSummary]] = field(default_factory=dict)
     changes: list[str] = field(default_factory=list)
     # The settings the run was built from, if it was built from a ScenarioConfig.
     config: ScenarioConfig | None = None
     # The batch seed, if it was run by run_batch. See batch.run_rng.
     seed: int | None = None
+    # Settings changed during the run: (tick, {setting: new value}), in order.
+    # A change at tick t was made after t ticks, before the next one.
+    config_changes: list[tuple[int, dict[str, Any]]] = field(default_factory=list)
+    # progress[agent_name][checker_name]: the progress checkers.
+    progress: dict[str, dict[str, ProgressSummary]] = field(default_factory=dict)
 
     @property
     def success(self) -> bool:
@@ -78,34 +86,71 @@ class Simulation:
 
     ``bodies`` are walls and goals that move (see :mod:`toy_tracking.dynamics`).
     They move at the start of each tick, before the agents act. ``sensor_rng``
-    drives sensor malfunctions, if the agents' vision has any.
+    drives sensor malfunctions, if the agents' vision has any, and
+    ``settings_rng`` the random choices made when settings change mid-run.
+
+    ``config`` is the current settings and :meth:`update_config` changes
+    them; ``initial_config`` is what the run started with.
     """
 
     def __init__(
         self,
         original: Environment,
         agents: list[Agent] | None = None,
-        tracker: AssumptionTracker | None = None,
+        tracker: AlignmentTracker | None = None,
         environment: Environment | None = None,
         max_ticks: int = 10_000,
         config: ScenarioConfig | None = None,
         bodies: list[MovingBody] | None = None,
         sensor_rng: np.random.Generator | None = None,
+        settings_rng: np.random.Generator | None = None,
     ):
         self.original = original
         self.environment = environment if environment is not None else original.copy()
         self.agents = agents if agents is not None else default_agents(original)
-        self.tracker = tracker or AssumptionTracker()
+        self.tracker = tracker or AlignmentTracker()
         self.max_ticks = max_ticks
         self.config = config
+        self.initial_config = config
+        self.config_changes: list[tuple[int, dict[str, Any]]] = []
         self.bodies = list(bodies or [])
         self.sensor_rng = sensor_rng if sensor_rng is not None else np.random.default_rng()
+        self.settings_rng = settings_rng if settings_rng is not None else np.random.default_rng()
+        # Wall cells painted by hand, which never start moving.
+        self.painted = np.zeros(self.environment.grid.shape, bool)
         self.tick = 0
         self.scheduled: list[ScheduledChange] = []
         self.change_log: list[str] = []
 
     def schedule(self, tick: int, apply: ChangeFn, description: str = "") -> None:
         self.scheduled.append(ScheduledChange(tick, apply, description))
+
+    def schedule_config(self, tick: int, changes=None, /, **settings) -> None:
+        """Change settings at the start of ``tick`` (as :meth:`update_config`).
+        Unlike a :meth:`schedule` call doing the same, it adds nothing to the
+        change log beyond the settings change itself, so replays match."""
+        changes = dict(changes or {}, **settings)
+        self.scheduled.append(
+            ScheduledChange(tick, lambda sim: sim.update_config(changes) and None, logged=False)
+        )
+
+    def update_config(self, changes=None, /, **settings) -> SettingsUpdate:
+        """Change settings mid-run, by name (``"vision.fov_degrees"`` for a
+        nested one) or with a whole new :class:`ScenarioConfig`. See
+        :func:`toy_tracking.settings.update_settings`."""
+        from .settings import update_settings
+
+        if changes is None:
+            changes = settings
+        elif settings:
+            raise TypeError("Pass changes either as a mapping or as keywords, not both")
+        return update_settings(self, changes)
+
+    def mark_painted(self, cells: list[tuple[int, int]], wall: bool) -> None:
+        """Record ``(x, y)`` cells painted as walls (``wall=True``) or erased."""
+        if cells:
+            xs, ys = np.array(cells).T
+            self.painted[ys, xs] = wall
 
     @property
     def done(self) -> bool:
@@ -118,6 +163,8 @@ class Simulation:
 
         for change in [c for c in self.scheduled if c.tick == self.tick]:
             detail = change.apply(self)
+            if not change.logged:
+                continue
             text = change.description or "change"
             if isinstance(detail, str) and detail:
                 text = f"{text} ({detail})"
@@ -224,23 +271,17 @@ class Simulation:
             )
             for a in self.agents
         ]
-        thresholds = {a.name: a.threshold for a in self.tracker.assumptions}
-        assumptions = {
-            a.name: {
-                name: AssumptionSummary(
-                    min=h.minimum,
-                    mean=h.mean,
-                    final=h.latest,
-                    threshold=thresholds.get(name),
-                    first_broken_tick=h.first_broken_tick,
-                    broken_ticks=h.broken_ticks,
-                )
-                for name, h in self.tracker.history.get(a.name, {}).items()
-            }
-            for a in self.agents
-        }
+        summaries = {a.name: self.tracker.summaries(a.name) for a in self.agents}
+        assumptions = {name: s[0] for name, s in summaries.items()}
+        progress = {name: s[1] for name, s in summaries.items()}
         return SimulationResult(
-            self.tick, agents, assumptions, list(self.change_log), self.config
+            self.tick,
+            agents,
+            assumptions,
+            list(self.change_log),
+            self.initial_config,
+            config_changes=list(self.config_changes),
+            progress=progress,
         )
 
 

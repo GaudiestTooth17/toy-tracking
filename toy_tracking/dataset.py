@@ -10,9 +10,12 @@ A :class:`Dataset` is a list of :class:`SimulationResult`, one per run.
 
 The CSV has one row per agent per run. ``config.*`` columns are the run's
 :class:`ScenarioConfig`, with dots following its structure (``config.power.
-capacity``). Any other column named ``<assumption>.<stat>`` is that field of
-the agent's :class:`AssumptionSummary`. The rest are run-level values or fields
-of :class:`AgentResult`. Columns are matched to those dataclasses' fields, so a
+capacity``). A column named ``assumption.<name>.<stat>`` is that field of the
+agent's :class:`AssumptionSummary` for that assumption checker, and
+``progress.<name>.<stat>`` that field of its :class:`ProgressSummary` for that
+progress checker. (Logs from before the two categories name assumption
+columns ``<name>.<stat>``; those still load as assumptions.) The rest are
+run-level values or fields of :class:`AgentResult`. Columns are matched to those dataclasses' fields, so a
 field added to any of them is saved and loaded automatically. A file with columns that match nothing is rejected rather
 than partly loaded.
 """
@@ -28,13 +31,13 @@ from pathlib import Path
 from types import NoneType
 from typing import Any, get_args, get_type_hints
 
-from .assumptions import AssumptionSummary
+from .assumptions import AssumptionSummary, ProgressSummary
 from .scenarios import ScenarioConfig
 from .simulation import AgentResult, SimulationResult
 
 Row = dict[str, str]
 
-_RUN_COLUMNS = frozenset({"run", "seed", "ticks", "changes"})
+_RUN_COLUMNS = frozenset({"run", "seed", "ticks", "changes", "config_changes"})
 
 
 @dataclass
@@ -54,9 +57,16 @@ class Dataset:
 
     @property
     def assumption_names(self) -> list[str]:
-        """Every assumption appearing in the dataset, in first-seen order."""
+        """Every assumption checker in the dataset, in first-seen order."""
         return list(
             dict.fromkeys(n for r in self.results for per in r.assumptions.values() for n in per)
+        )
+
+    @property
+    def progress_names(self) -> list[str]:
+        """Every progress checker in the dataset, in first-seen order."""
+        return list(
+            dict.fromkeys(n for r in self.results for per in r.progress.values() for n in per)
         )
 
     def save(self, path: str | Path) -> None:
@@ -81,8 +91,8 @@ def _flatten(config: Any, prefix: str) -> dict[str, Any]:
     return row
 
 
-# No AssumptionSummary field has the same name as a config field, so these
-# can't be mistaken for the columns of an assumption that is named "config".
+# Config columns are matched by their full names, so they can't be mistaken
+# for checker columns.
 _CONFIG_COLUMNS = frozenset(_flatten(ScenarioConfig(""), "config"))
 
 
@@ -111,8 +121,11 @@ def _to_rows(run: int, result: SimulationResult) -> Iterator[dict[str, Any]]:
             "status": agent.status.value,
         }
         for name, stats in result.assumptions.get(agent.name, {}).items():
-            row.update({f"{name}.{key}": value for key, value in vars(stats).items()})
+            row.update({f"assumption.{name}.{key}": value for key, value in vars(stats).items()})
+        for name, stats in result.progress.get(agent.name, {}).items():
+            row.update({f"progress.{name}.{key}": value for key, value in vars(stats).items()})
         row["changes"] = json.dumps(result.changes)
+        row["config_changes"] = json.dumps(result.config_changes)
         if result.config is not None:
             row.update(_flatten(result.config, "config"))
         yield row
@@ -122,16 +135,20 @@ def _from_rows(rows: list[Row]) -> SimulationResult:
     """Rebuild one run from its rows, which repeat the run-level columns."""
     agents = []
     assumptions = {}
+    progress = {}
     for row in rows:
         columns, groups = _split_columns(row)
         agent = AgentResult(**_parse_columns(AgentResult, columns - _RUN_COLUMNS, row))
         agents.append(agent)
-        # A row has empty cells for assumptions only other agents or runs have.
-        assumptions[agent.name] = {
-            name: AssumptionSummary(**_parse_columns(AssumptionSummary, group.keys(), group))
-            for name, group in groups.items()
-            if any(group.values())
-        }
+        # A row has empty cells for checkers only other agents or runs have.
+        assumptions[agent.name], progress[agent.name] = (
+            {
+                name: cls(**_parse_columns(cls, group.keys(), group))
+                for (kind, name), group in groups.items()
+                if kind == category and any(group.values())
+            }
+            for category, cls in (("assumption", AssumptionSummary), ("progress", ProgressSummary))
+        )
     return SimulationResult(
         ticks=int(rows[0]["ticks"]),
         agents=agents,
@@ -139,6 +156,10 @@ def _from_rows(rows: list[Row]) -> SimulationResult:
         changes=_changes(rows[0].get("changes", "")),
         config=_config(rows[0]),
         seed=_parse(rows[0].get("seed", ""), int | None),
+        config_changes=[
+            (int(tick), changes) for tick, changes in json.loads(rows[0].get("config_changes") or "[]")
+        ],
+        progress=progress,
     )
 
 
@@ -166,20 +187,26 @@ def _parse_nested(cls: type, columns: Row) -> Any:
     return cls(**nested, **_parse_columns(cls, flat.keys(), flat))
 
 
-def _split_columns(row: Row) -> tuple[set[str], dict[str, Row]]:
-    """Separate a row's plain column names from its ``<name>.<stat>`` groups.
+def _split_columns(row: Row) -> tuple[set[str], dict[tuple[str, str], Row]]:
+    """Separate a row's plain column names from its checker columns, grouped
+    by ``(category, checker name)``.
 
-    The split is at the last dot, as assumption names may contain dots."""
+    Checker columns are ``<category>.<name>.<stat>``, split at the first and
+    last dots, as checker names may contain dots. Older logs' ``<name>.<stat>``
+    columns are assumptions."""
     columns = set()
-    groups: dict[str, Row] = {}
+    groups: dict[tuple[str, str], Row] = {}
     for key, value in row.items():
         if key in _CONFIG_COLUMNS:
             continue
         name, _, stat = key.rpartition(".")
-        if name:
-            groups.setdefault(name, {})[stat] = value
-        else:
+        if not name:
             columns.add(key)
+            continue
+        category, _, rest = name.partition(".")
+        if category not in ("assumption", "progress") or not rest:
+            category, rest = "assumption", name
+        groups.setdefault((category, rest), {})[stat] = value
     return columns, groups
 
 

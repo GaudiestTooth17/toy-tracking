@@ -100,6 +100,12 @@ class PowerConfig:
     per_move: float = 1.0
     per_turn: float = 0.5
 
+    def __post_init__(self):
+        # Planning needs costs that can't go negative.
+        for name in ("capacity", "per_tick", "per_move", "per_turn"):
+            if getattr(self, name) < 0:
+                raise ValueError(f"{name} can't be negative")
+
     def action_cost(self, action: Action | Move) -> float:
         """Power charged for performing ``action`` (including the tick).
         Looking is free."""
@@ -171,6 +177,10 @@ class Agent:
     def on_blocked(self) -> None:
         """Called when a FORWARD move was refused by the simulation (after the
         bump has been delivered through :meth:`observe`)."""
+
+    def on_moved(self) -> None:
+        """Called when the simulation puts the agent somewhere new (for
+        example when the map changes under it)."""
 
 
 class Mode(Enum):
@@ -407,6 +417,34 @@ class ExplorerAgent(Agent):
             self.needs_replan = True
 
     def on_blocked(self) -> None:
+        self.needs_replan = True
+
+    def on_moved(self) -> None:
+        # The plan started from somewhere else.
+        self.plan.clear()
+        self._path.clear()
+        self.target = None
+        self.needs_replan = True
+
+    def reconfigure(
+        self,
+        stale_weight: float | None = None,
+        stale_time: float | None = None,
+        vision: VisionConfig | None = None,
+    ) -> None:
+        """Change how stale cells are valued or what the agent can see,
+        mid-run. Its beliefs are kept."""
+        if stale_weight is not None:
+            self.stale_weight = stale_weight
+        if stale_time is not None:
+            self.stale_time = stale_time
+        if vision is not None:
+            self.vision = vision
+        self._gain_tracker = (
+            GainTracker(self.size, self.vision, self.stale_weight, self.stale_time)
+            if self.vision.fov_degrees > 0
+            else None
+        )
         self.needs_replan = True
 
     def _forget_other_goals(self, xs: np.ndarray, ys: np.ndarray) -> None:

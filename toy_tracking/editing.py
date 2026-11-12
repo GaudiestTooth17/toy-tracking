@@ -21,6 +21,8 @@ class WallBrush:
         self.is_protected = is_protected
         self.mode: Cell | None = None
         self.changed = 0
+        # (x, y) of the cells this stroke changed.
+        self.cells: list[tuple[int, int]] = []
         self._last: tuple[int, int] | None = None
 
     @property
@@ -34,6 +36,7 @@ class WallBrush:
             return False
         self.mode = Cell.EMPTY if self.env.get(x, y) == Cell.WALL else Cell.WALL
         self.changed = 0
+        self.cells = []
         self._last = (x, y)
         self._paint(x, y)
         return True
@@ -64,6 +67,7 @@ class WallBrush:
         ):
             env.set(x, y, self.mode)
             self.changed += 1
+            self.cells.append((x, y))
 
 
 def _line(x0: int, y0: int, x1: int, y1: int):
