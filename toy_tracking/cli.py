@@ -65,26 +65,47 @@ def _add_scenario_args(p: argparse.ArgumentParser) -> None:
         default=None,
         help="how many cells the agent can see along each ray (default: no limit)",
     )
+    p.add_argument(
+        "--sensor-malf-prob",
+        type=float,
+        default=0.0,
+        help="chance that each cell the agent looks at is misread (empty as wall, wall or goal as empty)",
+    )
+    p.add_argument(
+        "--goal-speed", type=float, default=0.0, help="goal speed in cells per tick, random direction"
+    )
+    p.add_argument(
+        "--moving-walls",
+        type=float,
+        default=0.0,
+        help="share (0-1) of the cells of walls not on the boundary that move",
+    )
+    p.add_argument(
+        "--wall-speed", type=float, default=0.0, help="moving walls' speed in cells per tick"
+    )
     p.add_argument("--max-ticks", type=int, default=10_000)
     p.add_argument("--seed", type=int, default=0)
 
 
 def _config(parser: argparse.ArgumentParser, args: argparse.Namespace) -> ScenarioConfig:
     try:
-        vision = VisionConfig(args.fov, args.view_distance)
+        vision = VisionConfig(args.fov, args.view_distance, args.sensor_malf_prob)
+        return ScenarioConfig(
+            map_path=args.map,
+            power=PowerConfig(args.capacity, args.tick_cost, args.move_cost, args.turn_cost),
+            heading=Heading[args.heading.upper()],
+            stale_weight=args.stale_weight,
+            stale_time=args.stale_time,
+            random_walls=args.random_walls,
+            block_at=args.block_at,
+            max_ticks=args.max_ticks,
+            vision=vision,
+            goal_speed=args.goal_speed,
+            moving_walls=args.moving_walls,
+            wall_speed=args.wall_speed,
+        )
     except ValueError as e:
         parser.error(str(e))
-    return ScenarioConfig(
-        map_path=args.map,
-        power=PowerConfig(args.capacity, args.tick_cost, args.move_cost, args.turn_cost),
-        heading=Heading[args.heading.upper()],
-        stale_weight=args.stale_weight,
-        stale_time=args.stale_time,
-        random_walls=args.random_walls,
-        block_at=args.block_at,
-        max_ticks=args.max_ticks,
-        vision=vision,
-    )
 
 
 def view(argv: list[str] | None = None) -> None:

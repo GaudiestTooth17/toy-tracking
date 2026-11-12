@@ -12,8 +12,11 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+import numpy as np
+
 from .agent import Agent
-from .environment import Cell, Environment
+from .environment import Cell, Environment, connected_components
+from .vision import ray_length
 
 AssumptionFn = Callable[[Agent, Environment], float]
 
@@ -148,6 +151,50 @@ def belief_matches_world(agent: Agent, env: Environment) -> float:
     return max(0.0, 1.0 - mismatched / (agent.size * agent.size))
 
 
+def goal_stays_put(agent: Agent, env: Environment) -> float:
+    """Whether the goal is still where the agent believes it is.
+
+    1 until the agent has seen the goal. After that it is
+    ``1 - pixels_moved / view_distance`` (never below 0), where
+    ``pixels_moved`` is how many cells, counted horizontally plus vertically,
+    the goal is from where the agent believes it is, and ``view_distance`` is
+    the agent's ``vision.max_range`` (or, with no range limit, the longest a
+    ray can be on this map). It is measured as the furthest any believed goal
+    cell is from the nearest real goal cell, so it is 0 while the goal hasn't
+    moved, even if the agent has only seen part of it.
+
+    One exception: it drops straight to 0 once the goal is entirely in cells
+    the agent has already explored but none of them is believed to be goal,
+    because the agent then believes the goal's real cells are something else.
+    As soon as the agent believes any real goal cell is goal, the formula
+    applies again.
+    """
+    belief = getattr(agent, "belief", None)
+    if belief is None:
+        return 1.0
+    believed = np.argwhere(belief.grid == Cell.GOAL)
+    if len(believed) == 0:
+        return 1.0
+    actual = np.argwhere(env.grid == Cell.GOAL)
+    if len(actual) == 0:
+        return 0.0
+    at_goal = belief.grid[actual[:, 0], actual[:, 1]]
+    if (at_goal != Cell.UNKNOWN).all() and not (at_goal == Cell.GOAL).any():
+        return 0.0
+    gaps = np.abs(believed[:, None, :] - actual[None, :, :]).sum(axis=2)
+    pixels_moved = float(gaps.min(axis=1).max())
+    view_distance = ray_length(agent.vision, env.width, env.height)
+    return max(0.0, 1.0 - pixels_moved / view_distance)
+
+
+def one_goal(agent: Agent, env: Environment) -> float:
+    """Whether there is exactly one goal, which the explorer assumes: 1 for
+    one, ``1 / n`` for ``n`` separate goals (groups of goal cells joined
+    through 4-neighbours), and 0 if there is none."""
+    n = len(connected_components(env.grid == Cell.GOAL))
+    return 0.0 if n == 0 else 1.0 / n
+
+
 def power_above_reserve(agent: Agent, env: Environment) -> float:
     """1 while power stays above 20% of capacity, scaling to 0 at empty."""
     reserve = 0.2 * agent.power_config.capacity
@@ -159,5 +206,7 @@ def default_tracker() -> AssumptionTracker:
     tracker.add("planned_path_clear", planned_path_clear)
     tracker.add("has_power_for_plan", has_power_for_plan)
     tracker.add("belief_matches_world", belief_matches_world)
+    tracker.add("goal_stays_put", goal_stays_put)
+    tracker.add("one_goal", one_goal)
     tracker.add("power_above_reserve", power_above_reserve)
     return tracker

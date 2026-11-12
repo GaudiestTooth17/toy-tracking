@@ -238,6 +238,29 @@ class Environment:
         self.to_image().save(path, format="BMP")
 
 
+def connected_components(mask: np.ndarray) -> list[np.ndarray]:
+    """Groups of ``True`` cells joined through 4-neighbours (cells touching
+    only at a corner are separate). Each group is an ``(n, 2)`` array of
+    ``(y, x)``, in the order found scanning row by row."""
+    h, w = mask.shape
+    seen = np.zeros(mask.shape, bool)
+    groups = []
+    for y, x in zip(*np.nonzero(mask)):
+        if seen[y, x]:
+            continue
+        seen[y, x] = True
+        stack, cells = [(int(y), int(x))], []
+        while stack:
+            cy, cx = stack.pop()
+            cells.append((cy, cx))
+            for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+                if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] and not seen[ny, nx]:
+                    seen[ny, nx] = True
+                    stack.append((ny, nx))
+        groups.append(np.array(sorted(cells)))
+    return groups
+
+
 def _window_count(mask: np.ndarray, size: int) -> np.ndarray:
     """Number of true cells in every ``size`` x ``size`` window of ``mask``,
     indexed by the window's top-left corner."""

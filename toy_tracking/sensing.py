@@ -8,7 +8,7 @@ import numpy as np
 
 from .agent import Heading, Pose
 from .environment import Environment
-from .vision import VisionConfig, visible_cells
+from .vision import VisionConfig, perceived_cells, visible_cells
 
 
 @dataclass(frozen=True)
@@ -35,6 +35,7 @@ def look(
     direction: Heading,
     size: int,
     vision: VisionConfig | None = None,
+    rng: np.random.Generator | None = None,
 ) -> Observation:
     """What the body sees looking out of its side facing ``direction``.
 
@@ -42,10 +43,21 @@ def look(
     ``vision.fov_degrees`` (default 0: straight ahead, one ray per row or
     column of the body). Each ray continues until it leaves the grid, hits a
     wall (which is seen, but nothing behind it) or has crossed
-    ``vision.max_range`` cells. See :mod:`toy_tracking.vision`.
+    ``vision.max_range`` cells. If ``vision.sensor_malf_prob`` is above 0,
+    cells can be misread, using ``rng`` (a new generator if not given). See
+    :mod:`toy_tracking.vision`.
     """
-    cells = visible_cells(env.grid, pose.x, pose.y, int(direction), size, vision or VisionConfig())
-    return Observation.from_cells(env, cells)
+    vision = vision or VisionConfig()
+    if vision.sensor_malf_prob == 0:
+        cells = visible_cells(env.grid, pose.x, pose.y, int(direction), size, vision)
+        return Observation.from_cells(env, cells)
+    rng = rng if rng is not None else np.random.default_rng()
+    read = perceived_cells(env.grid, pose.x, pose.y, int(direction), size, vision, rng)
+    return Observation(
+        np.array([c[0] for c in read], dtype=np.intp),
+        np.array([c[1] for c in read], dtype=np.intp),
+        np.array([c[2] for c in read], dtype=env.grid.dtype),
+    )
 
 
 def touch(env: Environment, pose: Pose, size: int) -> Observation:

@@ -7,7 +7,10 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from .agent import Action, Agent, AgentStatus, ExplorerAgent, Heading, Move, Pose, PowerConfig
+import numpy as np
+
 from .assumptions import AssumptionSummary, AssumptionTracker
+from .dynamics import MovingBody
 from .environment import Environment
 from .sensing import look, touch
 from .vision import VisionConfig
@@ -72,6 +75,10 @@ class Simulation:
 
     The original environment is never mutated. Modify ``sim.environment``
     directly, or with :meth:`schedule` to apply a change at a given tick.
+
+    ``bodies`` are walls and goals that move (see :mod:`toy_tracking.dynamics`).
+    They move at the start of each tick, before the agents act. ``sensor_rng``
+    drives sensor malfunctions, if the agents' vision has any.
     """
 
     def __init__(
@@ -82,6 +89,8 @@ class Simulation:
         environment: Environment | None = None,
         max_ticks: int = 10_000,
         config: ScenarioConfig | None = None,
+        bodies: list[MovingBody] | None = None,
+        sensor_rng: np.random.Generator | None = None,
     ):
         self.original = original
         self.environment = environment if environment is not None else original.copy()
@@ -89,6 +98,8 @@ class Simulation:
         self.tracker = tracker or AssumptionTracker()
         self.max_ticks = max_ticks
         self.config = config
+        self.bodies = list(bodies or [])
+        self.sensor_rng = sensor_rng if sensor_rng is not None else np.random.default_rng()
         self.tick = 0
         self.scheduled: list[ScheduledChange] = []
         self.change_log: list[str] = []
@@ -114,6 +125,17 @@ class Simulation:
 
         for entity in list(self.environment.entities):
             entity.on_tick(self)
+
+        if self.bodies:
+            for body in self.bodies:
+                body.move(self.environment, self.agents)
+            self.bodies = [b for b in self.bodies if b.alive]
+            # The goal touching an agent counts however it happened.
+            for agent in self.agents:
+                if agent.active and self.environment.overlaps_goal(
+                    agent.pose.x, agent.pose.y, agent.size
+                ):
+                    agent.status = AgentStatus.REACHED_GOAL
 
         for agent in self.agents:
             if agent.active:
@@ -156,7 +178,9 @@ class Simulation:
             agent.stats.waits += 1
 
         agent.look = action.look
-        agent.observe(look(self.environment, agent.pose, action.look, agent.size, agent.vision))
+        agent.observe(
+            look(self.environment, agent.pose, action.look, agent.size, agent.vision, self.sensor_rng)
+        )
 
         agent.power -= cost
         agent.stats.power_used += cost

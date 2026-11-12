@@ -284,6 +284,159 @@ def test_look_gains_match_brute_force():
     assert np.array_equal(unknown, weighted)
 
 
+# ---------------------------------------------------------------- moving things
+
+
+def _corridor(width=20, height=7):
+    grid = np.full((height, width), Cell.EMPTY, dtype=np.uint8)
+    grid[0, :] = grid[-1, :] = Cell.WALL
+    grid[:, 0] = grid[:, -1] = Cell.WALL
+    return Environment(grid)
+
+
+def test_connected_components_ignore_corners():
+    from toy_tracking.environment import connected_components
+
+    mask = np.zeros((5, 5), bool)
+    mask[0, 0] = mask[1, 1] = True  # touch at a corner only
+    mask[3, 1:4] = mask[4, 3] = True  # joined through edges
+    sizes = sorted(len(g) for g in connected_components(mask))
+    assert sizes == [1, 1, 4]
+
+
+def test_moving_wall_bounces_off_walls_without_passing_through():
+    from toy_tracking.dynamics import MovingBody
+
+    env = _corridor()
+    env.set(5, 3, Cell.WALL)
+    body = MovingBody([(3, 5)], vx=3.0, vy=0.0, kind=Cell.WALL, bounce_off_agents=True)
+    xs = []
+    for _ in range(12):
+        body.move(env, [])
+        xs.append(int(body.cells[0, 1]))
+    # Fast enough to cross the corridor in a few ticks, but it can't skip a
+    # cell: it reaches the right wall, bounces, and comes back.
+    assert max(xs) == 18 and min(xs[3:]) < 18
+    assert all(1 <= x <= 18 for x in xs)
+    assert (env.grid == Cell.WALL).sum() == (_corridor().grid == Cell.WALL).sum() + 1
+
+
+def test_moving_wall_bounces_off_agents_and_goal():
+    from toy_tracking.dynamics import MovingBody
+
+    env = make_env(width=30, height=12, spawn=(20, 4), goal=(2, 4))
+    sim = Simulation(env)
+    agent = sim.agents[0]
+    body = MovingBody([(5, 12), (6, 12)], vx=1.0, vy=0.0, kind=Cell.WALL, bounce_off_agents=True)
+    sim.environment.fill_rect(12, 5, 1, 2, Cell.WALL)
+    for _ in range(40):
+        body.move(sim.environment, [agent])
+        x = int(body.cells[0, 1])
+        assert x < agent.pose.x  # never enters the agent
+        assert x > 5  # never enters the goal (x 2..5)
+
+
+def test_goal_touching_an_agent_reaches_it():
+    from toy_tracking import Agent, Action, Move
+    from toy_tracking.dynamics import MovingBody
+
+    class Waiter(Agent):
+        def decide(self):
+            return Action(Move.WAIT, self.pose.heading)
+
+    env = make_env(width=30, height=10, spawn=(20, 3), goal=(4, 3))
+    agent = Waiter(Pose(20, 3, Heading.WEST))
+    goal = MovingBody(np.argwhere(env.grid == Cell.GOAL), 1.0, 0.0, Cell.GOAL, bounce_off_agents=False)
+    sim = Simulation(env, agents=[agent], bodies=[goal])
+    result = sim.run()
+    assert result.success and result.ticks < 20
+
+
+def test_moving_walls_choose_whole_walls_off_the_boundary():
+    from toy_tracking.dynamics import moving_walls
+
+    env = Environment.from_bmp(MAPS / "big.bmp")
+    for fraction in (0.0, 0.3, 0.5, 1.0):
+        bodies, _ = moving_walls(env, np.random.default_rng(3), fraction, 0.5)
+        moved = sum(len(b.cells) for b in bodies)
+        assert moved <= fraction * (env.grid == Cell.WALL).sum()
+        for b in bodies:
+            assert b.kind == Cell.WALL and np.hypot(b.vx, b.vy) == pytest.approx(0.5)
+    assert sum(len(b.cells) for b in moving_walls(env, np.random.default_rng(3), 1.0, 0.5)[0]) == 1066
+
+    # The boundary never moves, nor walls touching it.
+    framed = Environment.from_bmp(MAPS / "turns.bmp")
+    assert moving_walls(framed, np.random.default_rng(0), 1.0, 0.5)[0] == []
+
+
+def test_moving_things_keep_their_cells():
+    config = ScenarioConfig(MAPS / "big.bmp", moving_walls=0.5, wall_speed=0.7, goal_speed=0.6, max_ticks=60)
+    sim = build_simulation(config, np.random.default_rng(0))
+    walls = (sim.environment.grid == Cell.WALL).sum()
+    start = sim.environment.grid.copy()
+    sim.run()
+    assert (sim.environment.grid == Cell.WALL).sum() == walls
+    assert (sim.environment.grid == Cell.GOAL).sum() == 16
+    assert not np.array_equal(sim.environment.grid, start)
+    assert any("walls moving" in c for c in sim.change_log)
+
+
+def test_explorer_catches_a_moving_goal():
+    config = ScenarioConfig(MAPS / "one_wall.bmp", goal_speed=0.5)
+    result = build_simulation(config, np.random.default_rng(0)).run()
+    assert result.success
+
+
+# ---------------------------------------------------------------- sensor noise
+
+
+def test_noise_free_sensor_reads_the_truth():
+    env = make_env(walls=[(10, 3, 1, 2)])
+    pose = Pose(1, 3, Heading.EAST)
+    exact = look(env, pose, Heading.EAST, 4)
+    noisy = look(env, pose, Heading.EAST, 4, VisionConfig(sensor_malf_prob=0.0), np.random.default_rng(0))
+    assert np.array_equal(exact.xs, noisy.xs) and np.array_equal(exact.values, noisy.values)
+
+
+def test_misread_empty_cells_block_like_walls():
+    env = Environment(np.full((10, 20), Cell.EMPTY, dtype=np.uint8))
+    obs = look(env, Pose(1, 3, Heading.EAST), Heading.EAST, 4, VisionConfig(sensor_malf_prob=1.0))
+    # Every first cell reads as a wall, which stops its ray.
+    assert sorted(zip(obs.xs.tolist(), obs.ys.tolist())) == [(5, y) for y in range(3, 7)]
+    assert (obs.values == Cell.WALL).all()
+
+
+def test_rays_past_a_misread_wall_report_empty_space():
+    grid = np.full((10, 20), Cell.EMPTY, dtype=np.uint8)
+    grid[3:7, 5] = Cell.WALL  # right in front of the agent
+    grid[4, 9] = Cell.WALL
+    grid[5, 12] = Cell.GOAL
+    env = Environment(grid)
+    obs = look(env, Pose(1, 3, Heading.EAST), Heading.EAST, 4, VisionConfig(sensor_malf_prob=1.0))
+    read = {(x, y): v for x, y, v in zip(obs.xs.tolist(), obs.ys.tolist(), obs.values.tolist())}
+    assert all(read[(5, y)] == Cell.EMPTY for y in range(3, 7))  # walls misread
+    # The rays carry on to the edge and everything behind reads as empty,
+    # including the real wall and goal there.
+    assert all(read[(x, y)] == Cell.EMPTY for x in range(6, 20) for y in range(3, 7))
+
+
+def test_each_cell_is_read_once_per_look():
+    env = Environment.from_bmp(MAPS / "turns.bmp")
+    vision = VisionConfig(120, 12, sensor_malf_prob=0.3)
+    rng = np.random.default_rng(5)
+    for heading in Heading:
+        obs = look(env, Pose(4, 4, heading), heading, 4, vision, rng)
+        assert len(set(zip(obs.xs.tolist(), obs.ys.tolist()))) == len(obs)
+    wrong = 0
+    total = 0
+    for _ in range(50):
+        obs = look(env, Pose(10, 4, Heading.SOUTH), Heading.SOUTH, 4, vision, rng)
+        truth = env.grid[obs.ys, obs.xs]
+        total += len(obs)
+        wrong += int((obs.values != truth).sum())
+    assert 0.15 < wrong / total < 0.6  # roughly the malfunction rate
+
+
 def _straight_look(env, pose, direction, size, max_range=None):
     """The beam as it was before fields of view: one straight ray per row or
     column of the body, in that order."""
@@ -388,19 +541,23 @@ def test_vision_config_is_checked():
 
 
 @pytest.mark.parametrize(
-    "stale_weight, stale_time",
-    [(0.05, 200.0), (0.05, 3.0), (0.0, 200.0), (0.05, 0.0)],
-    ids=["default", "rescales-often", "no-rechecking", "constant-stale-value"],
+    "stale_weight, stale_time, moving",
+    [(0.05, 200.0, False), (0.05, 3.0, False), (0.0, 200.0, False), (0.05, 0.0, False), (0.05, 200.0, True)],
+    ids=["default", "rescales-often", "no-rechecking", "constant-stale-value", "moving-and-noisy"],
 )
-def test_incremental_fan_gains_match_full_recompute(stale_weight, stale_time):
+def test_incremental_fan_gains_match_full_recompute(stale_weight, stale_time, moving):
+    extra = {}
+    if moving:
+        extra = dict(goal_speed=0.4, moving_walls=1.0, wall_speed=0.5)
     config = ScenarioConfig(
-        MAPS / "turns.bmp",
-        vision=VisionConfig(90, 10),
+        MAPS / ("one_wall.bmp" if moving else "turns.bmp"),
+        vision=VisionConfig(90, 10, sensor_malf_prob=0.02 if moving else 0.0),
         stale_weight=stale_weight,
         stale_time=stale_time,
         random_walls=3,
         block_at=20,
         max_ticks=120,
+        **extra,
     )
     sim = build_simulation(config, np.random.default_rng(1))
     agent = sim.agents[0]
@@ -532,6 +689,86 @@ def test_tracker_records_first_break():
     assert tracker.ever_broken("agent") == {"early": 5}
 
 
+def test_goal_stays_put_holds_while_the_goal_is_where_it_was_seen():
+    from toy_tracking.assumptions import goal_stays_put
+
+    env = make_env(width=30, height=10, spawn=(1, 3), goal=(20, 3))
+    sim = Simulation(env, tracker=default_tracker())
+    agent = sim.agents[0]
+    assert goal_stays_put(agent, sim.environment) == 1.0  # not seen yet
+    result = sim.run()
+    assert result.success
+    stats = result.assumptions[agent.name]["goal_stays_put"]
+    assert stats.min == 1.0 and not stats.ever_broken
+
+
+def test_goal_stays_put_falls_with_distance_from_the_believed_goal():
+    from toy_tracking.assumptions import goal_stays_put
+
+    env = make_env(width=40, height=10, spawn=(1, 3), goal=(12, 3))
+    sim = Simulation(env)
+    agent = sim.agents[0]
+    while agent.stats.goal_seen_tick is None:
+        sim.step()
+    assert goal_stays_put(agent, sim.environment) == 1.0
+    # Forget everything beyond the goal, so moves there go into unexplored cells.
+    agent.belief.fill_rect(16, 0, 24, 10, Cell.UNKNOWN)
+
+    def moved_to(x, y):
+        world = sim.environment.copy()
+        world.clear(12, 3, 4, 4)
+        world.fill_rect(x, y, 4, 4, Cell.GOAL)
+        return world
+
+    # 1 - pixels moved / view distance; with no range limit the view
+    # distance is the longest a straight ray can be here, 40 cells.
+    for dx, dy, expected in [(1, 0, 1 - 1 / 40), (4, 0, 0.9), (10, 2, 0.7), (24, 3, 1 - 27 / 40)]:
+        assert goal_stays_put(agent, moved_to(12 + dx, 3 + dy)) == pytest.approx(expected), (dx, dy)
+
+    # Entirely in explored cells the agent doesn't believe are goal: 0 at once.
+    world = moved_to(20, 3)
+    agent.belief.set(20, 3, Cell.EMPTY)  # only partly explored: still the formula
+    assert goal_stays_put(agent, world) == pytest.approx(1 - 8 / 40)
+    agent.belief.fill_rect(20, 3, 4, 4, Cell.EMPTY)
+    assert goal_stays_put(agent, world) == 0.0
+    agent.belief.set(23, 6, Cell.WALL)  # explored as anything but goal still counts
+    assert goal_stays_put(agent, world) == 0.0
+    agent.belief.set(23, 6, Cell.GOAL)  # believes part of the real goal: the formula again
+    assert goal_stays_put(agent, world) == pytest.approx(1 - 8 / 40)  # old cells still 8 away
+
+    agent.belief.fill_rect(16, 0, 24, 10, Cell.UNKNOWN)
+    agent.vision = VisionConfig(0, 8)  # with a view distance, it's the scale
+    assert goal_stays_put(agent, moved_to(14, 3)) == pytest.approx(0.75)
+
+
+def test_one_goal_counts_separate_goals():
+    from toy_tracking.assumptions import one_goal
+
+    env = make_env(width=30, height=10, spawn=(1, 3), goal=(20, 3))
+    sim = Simulation(env)
+    agent = sim.agents[0]
+    assert one_goal(agent, env) == 1.0
+    two = env.copy()
+    two.fill_rect(10, 0, 2, 2, Cell.GOAL)
+    assert one_goal(agent, two) == 0.5
+    none = env.copy()
+    none.clear(20, 3, 4, 4)
+    assert one_goal(agent, none) == 0.0
+
+
+def test_explorer_forgets_other_goals_when_it_sees_one():
+    from toy_tracking.sensing import Observation
+
+    env = make_env(width=40, height=12, spawn=(1, 3), goal=(30, 3))
+    agent = Simulation(env).agents[0]
+    agent.belief.fill_rect(10, 8, 4, 4, Cell.GOAL)  # an old sighting
+    agent.belief.fill_rect(31, 3, 3, 4, Cell.GOAL)  # partly seen before
+    xs, ys = np.array([30, 30]), np.array([3, 4])  # now seen: next to it
+    agent.observe(Observation(xs, ys, np.array([Cell.GOAL, Cell.GOAL], dtype=np.uint8)))
+    assert (agent.belief.region(10, 8, 4, 4) == Cell.UNKNOWN).all()
+    assert (agent.belief.region(31, 3, 3, 4) == Cell.GOAL).all()  # joined to what it saw
+
+
 def test_tracker_rejects_out_of_range():
     tracker = AssumptionTracker()
     tracker.add("bad", lambda a, e: 2.0)
@@ -627,7 +864,10 @@ def test_saved_settings_reproduce_each_run(tmp_path):
         random_walls=3,
         block_at=5,
         max_ticks=500,
-        vision=VisionConfig(60, 10),
+        vision=VisionConfig(60, 10, sensor_malf_prob=0.02),
+        goal_speed=0.3,
+        moving_walls=1.0,
+        wall_speed=0.4,
     )
     path = tmp_path / "log.csv"
     run_batch(lambda i, rng: build_simulation(config, rng), 3, seed=None).save(path)

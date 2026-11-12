@@ -3,7 +3,7 @@
 Left pane: what the agent believes the environment is; cells it has never
 observed are dark purple (press B to show the original map instead). Right
 pane: the true, modified environment, with cells that differ from the
-original highlighted. Both panes show the agent, its planned path, the
+original highlighted (moving walls are blue and not counted as changes). Both panes show the agent, its planned path, the
 direction it is looking (yellow edge) and what it saw this tick. The window
 can be resized, and the panes scale to fill it.
 
@@ -52,6 +52,7 @@ OK = (90, 200, 120)
 BAD = (235, 85, 85)
 ADDED_WALL = (150, 30, 30)
 REMOVED_WALL = (255, 190, 190)
+MOVING_WALL = (70, 100, 170)
 AGENT_COLOR = (40, 110, 255)
 PATH_COLOR = (255, 150, 0)
 SENSOR_COLOR = (255, 220, 0)
@@ -96,6 +97,7 @@ class SimulationViewer(arcade.Window):
         self._texture_ids = itertools.count()
         self._texts: dict[str, arcade.Text] = {}
         self._brush: WallBrush | None = None
+        self._moving_start = self._moving_wall_mask()
 
     # ----------------------------------------------------------------- layout
     def _default_cell(self) -> float:
@@ -150,7 +152,16 @@ class SimulationViewer(arcade.Window):
         self._brush = None
         self._view_textures.clear()
         self.sim = self.make_simulation()
+        self._moving_start = self._moving_wall_mask()
         self._acc = 0.0
+
+    def _moving_wall_mask(self) -> np.ndarray:
+        """Cells currently covered by moving walls."""
+        mask = np.zeros(self.sim.environment.grid.shape, bool)
+        for body in self.sim.bodies:
+            if body.kind == Cell.WALL and body.alive:
+                mask[body.cells[:, 0], body.cells[:, 1]] = True
+        return mask
 
     # ------------------------------------------------------------------ input
     def on_key_press(self, symbol: int, modifiers: int) -> None:
@@ -231,7 +242,14 @@ class SimulationViewer(arcade.Window):
             # Staleness changes every tick even when the belief doesn't.
             extra_state=sim.tick if staleness is not None else None,
         )
-        self._draw_grid("right", 1, sim.environment, reference=sim.original, spawns=False)
+        self._draw_grid(
+            "right",
+            1,
+            sim.environment,
+            reference=sim.original,
+            spawns=False,
+            moving=(self._moving_wall_mask(), self._moving_start) if sim.bodies else None,
+        )
         right_titles = ["Modified environment (truth)", "Truth"]
         for pane, titles in ((0, left_titles), (1, right_titles)):
             self._label(
@@ -256,6 +274,7 @@ class SimulationViewer(arcade.Window):
         spawns: bool,
         staleness: np.ndarray | None = None,
         extra_state: object = None,
+        moving: tuple[np.ndarray, np.ndarray] | None = None,
     ) -> None:
         state = (
             id(env),
@@ -266,7 +285,7 @@ class SimulationViewer(arcade.Window):
         cached = self._textures.get(key)
         if cached is None or cached[0] != state:
             texture = arcade.Texture(
-                _render(env, reference, spawns, staleness),
+                _render(env, reference, spawns, staleness, moving),
                 hash=f"{key}-{'-'.join(map(str, state))}",
             )
             if cached is not None:
@@ -465,7 +484,11 @@ def _render(
     reference: Environment | None,
     spawns: bool,
     staleness: np.ndarray | None = None,
+    moving: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> Image.Image:
+    """``moving`` is (cells moving walls cover now, cells they covered at the
+    start): moving walls are drawn in their own colour and not highlighted
+    as added or removed."""
     rgb = np.array(env.to_image(include_spawns=spawns))
     if staleness is not None:
         seen = env.grid != Cell.UNKNOWN
@@ -473,8 +496,12 @@ def _render(
         unknown = np.array(PALETTE[Cell.UNKNOWN], dtype=np.float64)
         rgb[seen] = (rgb[seen] * (1 - fade) + unknown * fade).round().astype(np.uint8)
     if reference is not None and reference.grid.shape == env.grid.shape:
-        rgb[(env.grid == Cell.WALL) & (reference.grid != Cell.WALL)] = ADDED_WALL
-        rgb[(env.grid != Cell.WALL) & (reference.grid == Cell.WALL)] = REMOVED_WALL
+        none = np.zeros(env.grid.shape, bool)
+        now, start = moving if moving is not None else (none, none)
+        rgb[(env.grid == Cell.WALL) & (reference.grid != Cell.WALL) & ~now] = ADDED_WALL
+        rgb[(env.grid != Cell.WALL) & (reference.grid == Cell.WALL) & ~start] = REMOVED_WALL
+        if moving is not None:
+            rgb[now] = MOVING_WALL
     return Image.fromarray(rgb, "RGB").convert("RGBA")
 
 

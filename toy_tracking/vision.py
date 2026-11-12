@@ -9,6 +9,12 @@ their corners block it. It stops at the first wall, which it sees, or after
 with the first cell outside the body. ``fov_degrees=0`` gives today's straight
 beam, as wide as the body.
 
+The sensor can malfunction: with probability ``sensor_malf_prob`` each cell in
+a look is misread, empty space as a wall and a wall or goal as empty space. A
+cell misread as a wall blocks the ray like a real wall. A real wall misread as
+empty lets the ray carry on, and every cell behind it on that ray reads as
+empty.
+
 The rays are worked out once per body size, field of view and range, as a
 prefix tree of cells (rays that start the same way share nodes), and reused
 by :func:`visible_cells`, :func:`look_gains` and :class:`GainTracker`.
@@ -54,12 +60,18 @@ class VisionConfig:
 
     fov_degrees: float = 0.0
     max_range: int | None = None
+    # Chance that each cell in a look is misread (see the module docstring).
+    sensor_malf_prob: float = 0.0
 
     def __post_init__(self):
         if not 0 <= self.fov_degrees <= 180:
             raise ValueError(f"fov_degrees must be between 0 and 180, not {self.fov_degrees}")
         if self.max_range is not None and self.max_range < 1:
             raise ValueError(f"max_range must be at least 1 or None, not {self.max_range}")
+        if not 0 <= self.sensor_malf_prob <= 1:
+            raise ValueError(
+                f"sensor_malf_prob must be between 0 and 1, not {self.sensor_malf_prob}"
+            )
         if self.fov_degrees > 0 and self.max_range is None:
             raise ValueError(
                 "A field of view wider than 0 degrees needs a max_range (--view-distance): "
@@ -247,6 +259,65 @@ def visible_cells(
         seen[(cx, cy)] = None
         i = end if grid[cy, cx] == wall else i + 1
     return list(seen)
+
+
+def perceived_cells(
+    grid: np.ndarray,
+    x: int,
+    y: int,
+    direction: int,
+    size: int,
+    vision: VisionConfig,
+    rng: np.random.Generator,
+) -> list[tuple[int, int, int]]:
+    """Like :func:`visible_cells`, but through a sensor that misreads each
+    cell with probability ``vision.sensor_malf_prob``. Returns
+    ``(x, y, value read)`` for each cell, once each.
+
+    Each cell is read once per look, so every ray crossing it agrees. A ray
+    stops at a cell read as a wall. A ray that passes a real wall (read as
+    empty) carries on, and the cells it reaches after that read as empty;
+    a cell some other ray reaches directly is read normally instead.
+    """
+    h, w = grid.shape
+    nodes = stencils(size, vision.fov_degrees, ray_length(vision, w, h))[direction].nodes
+    p = vision.sensor_malf_prob
+    wall, goal, empty = int(Cell.WALL), int(Cell.GOAL), int(Cell.EMPTY)
+    readings: dict[tuple[int, int], int] = {}  # cells reached directly
+    behind: dict[tuple[int, int], None] = {}  # cells reached only past a real wall
+    # Ancestors of the current node as (end of subtree, passed a real wall).
+    path: list[tuple[int, bool]] = []
+    i, n = 0, len(nodes)
+    while i < n:
+        while path and i >= path[-1][0]:
+            path.pop()
+        past_wall = path[-1][1] if path else False
+        dx, dy, end = nodes[i]
+        cx, cy = x + dx, y + dy
+        if not (0 <= cx < w and 0 <= cy < h):
+            i = end
+            continue
+        cell = (cx, cy)
+        if past_wall:
+            behind.setdefault(cell, None)
+            path.append((end, True))
+            i += 1
+            continue
+        reading = readings.get(cell)
+        if reading is None:
+            truth = int(grid[cy, cx])
+            reading = truth
+            if p and rng.random() < p:
+                reading = wall if truth == empty else empty if truth in (wall, goal) else truth
+            readings[cell] = reading
+        if reading == wall:
+            i = end
+        else:
+            path.append((end, int(grid[cy, cx]) == wall))
+            i += 1
+    out = [(cx, cy, v) for (cx, cy), v in readings.items()]
+    out += [(cx, cy, empty) for cell in behind if cell not in readings for cx, cy in [cell]]
+    return out
 
 
 # ------------------------------------------------------------- all poses

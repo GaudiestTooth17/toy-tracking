@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from .environment import AGENT_SIZE, Cell, Environment
+from .environment import AGENT_SIZE, Cell, Environment, connected_components
 from .vision import GainTracker, VisionConfig
 from .vision import look_gains as vision_look_gains
 
@@ -197,6 +197,10 @@ class ExplorerAgent(Agent):
       what it sees blocks the path. If its belief says the goal can't be
       reached, it goes back to exploring (and rechecking) and retries A*
       whenever its belief changes.
+
+    It assumes there is exactly one goal: when it sees goal cells, it forgets
+    any goal cells it believed in elsewhere (they become unknown), and it
+    replans whenever where it believes the goal is changes.
     """
 
     def __init__(
@@ -277,8 +281,14 @@ class ExplorerAgent(Agent):
     # ---------------------------------------------------------------- decide
     def decide(self) -> Action:
         p = self.pose
-        # Standing somewhere is as good as observing it.
+        # Standing somewhere is as good as observing it: it's empty (if the
+        # goal were here the run would be over, so a goal believed here moved).
         self.last_seen[p.y : p.y + self.size, p.x : p.x + self.size] = self.stats.ticks
+        footprint = self.belief.region(p.x, p.y, self.size, self.size)
+        if (footprint != Cell.EMPTY).any():
+            if (footprint == Cell.GOAL).any():
+                self.needs_replan = True
+            self.belief.clear(p.x, p.y, self.size, self.size)
 
         gains = self.gains() if self.mode is Mode.EXPLORE else None
         if (
@@ -376,9 +386,18 @@ class ExplorerAgent(Agent):
         believed = self.belief.grid[observation.ys, observation.xs]
         if np.array_equal(believed, observation.values):
             return
+        goal_before = self.belief.grid == Cell.GOAL
         self.belief.set_cells(observation.xs, observation.ys, observation.values)
-        if (observation.values == Cell.GOAL).any() and self.stats.goal_seen_tick is None:
-            self.stats.goal_seen_tick = self.stats.ticks
+        seen_goal = observation.values == Cell.GOAL
+        if seen_goal.any():
+            self._forget_other_goals(observation.xs[seen_goal], observation.ys[seen_goal])
+            if self.stats.goal_seen_tick is None:
+                self.stats.goal_seen_tick = self.stats.ticks
+        if self.mode is Mode.GO_TO_GOAL and not np.array_equal(
+            goal_before, self.belief.grid == Cell.GOAL
+        ):
+            # The goal is somewhere else (or gone): the plan leads to the old spot.
+            self.needs_replan = True
         if (self.belief.grid == Cell.GOAL).any() and self.mode is Mode.EXPLORE:
             # New information may have opened a way to a known goal.
             self.mode = Mode.GO_TO_GOAL
@@ -388,6 +407,18 @@ class ExplorerAgent(Agent):
 
     def on_blocked(self) -> None:
         self.needs_replan = True
+
+    def _forget_other_goals(self, xs: np.ndarray, ys: np.ndarray) -> None:
+        """Keep the believed goal cells joined to the ones just seen at
+        ``(xs, ys)`` and mark any others unknown: there's only one goal."""
+        goal = self.belief.grid == Cell.GOAL
+        seen = set(zip(ys.tolist(), xs.tolist()))
+        stale = [
+            g for g in connected_components(goal) if not seen.intersection(map(tuple, g.tolist()))
+        ]
+        if stale:
+            ys_, xs_ = np.concatenate(stale).T
+            self.belief.set_cells(xs_, ys_, np.full(len(xs_), Cell.UNKNOWN, dtype=np.uint8))
 
 
 def front_rect(pose: Pose, size: int, depth: int) -> tuple[int, int, int, int]:

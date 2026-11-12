@@ -10,6 +10,7 @@ import numpy as np
 from .agent import Heading, PowerConfig, plan_path
 from .assumptions import AssumptionTracker, default_tracker
 from .environment import AGENT_SIZE, Cell, Environment
+from .dynamics import moving_goal, moving_walls
 from .simulation import Simulation, default_agents
 from .vision import VisionConfig
 
@@ -74,9 +75,19 @@ class ScenarioConfig:
     block_at: int | None = None
     max_ticks: int = 10_000
     vision: VisionConfig = VisionConfig()
+    # Cells per tick, in a random direction. 0 keeps the goal still.
+    goal_speed: float = 0.0
+    # Share of the cells of walls not on the map's boundary that move, and
+    # their speed in cells per tick (each in its own random direction).
+    moving_walls: float = 0.0
+    wall_speed: float = 0.0
 
     def __post_init__(self):
         self.map_path = Path(self.map_path)
+        if not 0 <= self.moving_walls <= 1:
+            raise ValueError(f"moving_walls must be between 0 and 1, not {self.moving_walls}")
+        if self.goal_speed < 0 or self.wall_speed < 0:
+            raise ValueError("goal_speed and wall_speed can't be negative")
 
 
 def build_simulation(
@@ -87,6 +98,8 @@ def build_simulation(
     """Load a map and apply the configured modifications to the true world.
     Agents start knowing nothing about either."""
     rng = rng if rng is not None else np.random.default_rng()
+    # Sensor noise gets its own stream, so it doesn't shift the draws below.
+    sensor_rng = rng.spawn(1)[0]
     original = Environment.from_bmp(config.map_path)
     agents = default_agents(
         original,
@@ -102,8 +115,19 @@ def build_simulation(
         tracker=tracker or default_tracker(),
         max_ticks=config.max_ticks,
         config=config,
+        sensor_rng=sensor_rng,
     )
     for desc in random_walls(sim.environment, rng, config.random_walls):
+        sim.change_log.append(f"setup: {desc}")
+    # Drawn after the random walls, so turning movement on doesn't change them.
+    if config.moving_walls > 0 and config.wall_speed > 0:
+        walls, desc = moving_walls(sim.environment, rng, config.moving_walls, config.wall_speed)
+        sim.bodies.extend(walls)
+        sim.change_log.append(f"setup: {desc}")
+    if config.goal_speed > 0:
+        goal, desc = moving_goal(sim.environment, rng, config.goal_speed)
+        if goal is not None:
+            sim.bodies.append(goal)
         sim.change_log.append(f"setup: {desc}")
     if config.block_at is not None:
         sim.schedule(config.block_at, block_planned_path, "block planned path")
