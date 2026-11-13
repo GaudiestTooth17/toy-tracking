@@ -39,7 +39,7 @@ The viewer starts paused. The window can be resized or maximised, and both panes
 | click / drag (right pane) | paint walls in the modified environment. If the stroke starts on a wall it erases walls instead. Goal cells and the agent's body are never changed. |
 | ESC | quit |
 
-The left pane shows what the agent believes the environment is. Cells it has never observed are dark purple. Cells it has seen fade towards purple the longer it goes without seeing them again (up to 70% of the way at the oldest), so you can watch which areas it considers out of date and will want to recheck. The right pane shows the modified (true) environment, with added walls in dark red and removed walls in pink. Moving walls are blue and aren't counted as added or removed. On both panes the orange line is the agent's planned path, the yellow bar on the agent's body shows which way it is looking, and the yellow shading marks the cells it saw this tick. The HUD shows the agent's mode (`explore` or `go_to_goal`), the share of the map it has observed, the tick it first saw the goal, and its field of view.
+The left pane shows what the agent believes the environment is. Cells it has never observed are dark purple. Cells it has seen fade towards purple the longer it goes without seeing them again (up to 70% of the way at the oldest), so you can watch which areas it considers out of date and will want to recheck. The right pane shows the modified (true) environment, with added walls in dark red and removed walls in pink. Moving walls are blue. Walls that are somewhere else because they moved aren't counted as added or removed, including after they stop (for example when you change the share of moving walls); only walls you paint or erase, and changes such as a blocked path, are highlighted. On both panes the orange line is the agent's planned path, the yellow bar on the agent's body shows which way it is looking, and the yellow shading marks the cells it saw this tick. The HUD shows the agent's mode (`explore` or `go_to_goal`), the share of the map it has observed, the tick it first saw the goal, and its field of view.
 
 ### Settings window
 
@@ -47,9 +47,11 @@ Press S, or start with `--settings`, to open a separate window with every settin
 
 - **Apply** changes the running simulation. Most settings take effect at once. The ones marked "(on restart)" (starting heading, random walls and seed) are saved for the next restart.
 - **Apply and restart** starts a new run with the new settings. R in the viewer also restarts with the current settings.
-- **Revert** puts back the current settings, **Copy command line** copies the matching `view.py` command.
+- **Revert** puts back the current settings. **Copy view command** and **Copy batch command** copy the matching `view.py` and `batch.py` commands.
 
-Below the buttons the window lists what each change did, or why a value was rejected (nothing changes if any value is invalid). Closing the settings window leaves the viewer running.
+Return does the same as Apply. Below the buttons the window lists what each change did, or why a value was rejected; a rejected value's reason is also shown under its field, nothing changes, and what you typed is kept so you can fix it. If settings change some other way (such as a change scheduled with `sim.schedule_config`), the window shows the new values. Closing the settings window leaves the viewer running, and S opens it again.
+
+The settings window uses tkinter. If your Python doesn't have it, pressing S shows a message in the viewer and the terminal instead (on Debian or Ubuntu, install `python3-tk`, or `python3.13-tk` for a Python 3.13 from a PPA).
 
 What changes at once, mid-run:
 
@@ -189,12 +191,12 @@ python tools/make_maps.py
 
 ## Writing checkers
 
-A checker is a function `fn(agent, environment) -> float` that returns a value in [0, 1]. An `AlignmentTracker` evaluates its checkers every tick, in two categories:
+A checker is a function `fn(agent, environment) -> float`. Values can be any finite number, though the example assumptions use [0, 1]. An `AlignmentTracker` evaluates its checkers every tick, in two categories:
 
 - **Assumption** checkers measure whether something the agent relies on holds, where 1 means it holds. A value below the assumption's threshold counts as broken.
 - **Progress** checkers measure how far along the agent is. They are never broken.
 
-The viewer shows the two in separate sections, and only assumptions turn red or record when they first broke.
+The viewer shows them in two columns under each agent: "Assumption Checkers" on the left and "Progress Checkers" on the right. Only assumptions turn red or record when they first broke.
 
 ```python
 from toy_tracking import AlignmentTracker, ScenarioConfig, build_simulation
@@ -216,13 +218,14 @@ print(result.assumptions)
 print(result.progress)
 ```
 
-`tracker.add_assumption(name, fn, threshold)` and `tracker.add_progress(name, fn)` do the same without decorators. Checker names must be unique across both categories.
+`tracker.add_assumption(name, fn, threshold)` and `tracker.add_progress(name, fn)` do the same without decorators. A progress checker whose values aren't limited to [0, 1] should pass `bounded=False`, and the viewer then shows its value without a bar. Checker names must be unique across both categories.
 
-`toy_tracking/assumptions.py` contains example checkers and `default_tracker()`, which has `exploration` and `exploration_is_fast_enough` as progress checkers and the rest as assumptions. Checker functions are given the true environment, so they can compare what the agent believes with what is really there. Some of the examples:
+`toy_tracking/assumptions.py` contains example checkers and `default_tracker()`, which has `exploration`, `exploration_is_fast_enough` and `goal_distance_change` as progress checkers and the rest as assumptions. Checker functions are given the true environment, so they can compare what the agent believes with what is really there. Some of the examples:
 
 - `goal_stays_put` is 1 until the agent has seen the goal, then `1 - pixels_moved / view_distance` (never below 0). `pixels_moved` is how far, horizontally plus vertically, the goal is from where the agent believes it is, and `view_distance` is the agent's view distance (or, with no limit, the longest a ray can be on the map). It drops straight to 0 once the goal is entirely in cells the agent has explored but believes aren't goal, and the formula applies again as soon as the agent believes any of the goal's real cells is goal.
 - `exploration_is_fast_enough` estimates the power needed to explore the rest of the map at the rate so far (the mean power per cell explored, times the cells still unexplored) and is 1 while the agent has at least that much power left, 0 otherwise.
 - `exploration` is the share of the map the agent has explored: the cells it has any belief about divided by all the cells in the map.
+- `goal_distance_change` records the Euclidean distance from the centre of the agent to the centre of the goal every tick and is the sum of the differences between consecutive distances (`np.diff(distances).sum()`), which is negative once the agent is closer than it started.
 - `one_goal` is 1 when there is exactly one goal, `1/n` for `n` separate goals and 0 for none: the explorer's assumption that there's only one.
 
 To change the environment in code, edit `sim.environment` (for example with `add_wall`, `clear` or `set`), or use `sim.schedule(tick, fn)` to apply a change at a given tick. `sim.original` is never modified.

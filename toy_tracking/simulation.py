@@ -11,7 +11,7 @@ import numpy as np
 
 from .assumptions import AlignmentTracker, AssumptionSummary, ProgressSummary
 from .dynamics import MovingBody
-from .environment import Environment
+from .environment import Cell, Environment
 from .sensing import look, touch
 from .vision import VisionConfig
 
@@ -118,6 +118,12 @@ class Simulation:
         self.settings_rng = settings_rng if settings_rng is not None else np.random.default_rng()
         # Wall cells painted by hand, which never start moving.
         self.painted = np.zeros(self.environment.grid.shape, bool)
+        # Cells a moving wall has covered (including where it started), even
+        # if it has since stopped. A difference from the original map there
+        # comes from movement, not from an edit, so the viewer doesn't
+        # highlight it. Painting a cell by hand clears it.
+        self.moved = np.zeros(self.environment.grid.shape, bool)
+        self.note_motion()
         self.tick = 0
         self.scheduled: list[ScheduledChange] = []
         self.change_log: list[str] = []
@@ -151,6 +157,15 @@ class Simulation:
         if cells:
             xs, ys = np.array(cells).T
             self.painted[ys, xs] = wall
+            self.moved[ys, xs] = False  # an edit now, whatever moved there before
+
+    def note_motion(self) -> None:
+        """Add the cells moving walls cover now, and where they started, to
+        :attr:`moved`."""
+        for body in self.bodies:
+            if body.kind == Cell.WALL:
+                for cells in (body.cells, body.origin):
+                    self.moved[cells[:, 0], cells[:, 1]] = True
 
     @property
     def done(self) -> bool:
@@ -177,6 +192,7 @@ class Simulation:
             for body in self.bodies:
                 body.move(self.environment, self.agents)
             self.bodies = [b for b in self.bodies if b.alive]
+            self.note_motion()
             # The goal touching an agent counts however it happened.
             for agent in self.agents:
                 if agent.active and self.environment.overlaps_goal(

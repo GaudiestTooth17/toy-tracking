@@ -797,6 +797,44 @@ def test_settings_form_round_trip_and_command_line():
     assert args.fov == 90 and args.view_distance == 12 and args.block_at == 7 and args.seed == 3
 
 
+def test_settings_errors_are_matched_to_their_fields():
+    from toy_tracking.settings import error_field, with_changes
+
+    config = ScenarioConfig(MAPS / "one_wall.bmp")
+    cases = {
+        "vision.max_range": {"vision.fov_degrees": "60"},  # a fan needs a view distance
+        "vision.fov_degrees": {"vision.fov_degrees": "200", "vision.max_range": "5"},
+        "power.capacity": {"power.capacity": "lots"},
+        "power.per_move": {"power.per_move": "-1"},
+        "moving_walls": {"moving_walls": "2"},
+        "vision.sensor_malf_prob": {"vision.sensor_malf_prob": "3"},
+        "max_ticks": {"max_ticks": "1.5"},
+    }
+    for field, changes in cases.items():
+        with pytest.raises(ValueError) as error:
+            with_changes(config, changes)
+        assert error_field(str(error.value)) == field, changes
+    sim = build_simulation(config)
+    with pytest.raises(ValueError) as error:
+        sim.update_config(map_path=MAPS / "turns.bmp")  # a different size
+    assert error_field(str(error.value)) == "map_path"
+    assert error_field("something else went wrong") is None
+
+
+def test_settings_command_line_works_for_batch_too():
+    import argparse, shlex
+    from toy_tracking.cli import _add_scenario_args
+    from toy_tracking.settings import command_line
+
+    config = ScenarioConfig(MAPS / "turns.bmp", goal_speed=0.5, random_walls=3)
+    line = command_line(config, 4, "batch.py")
+    assert line.startswith("python batch.py --map ")
+    parser = argparse.ArgumentParser()
+    _add_scenario_args(parser)
+    args = parser.parse_args(shlex.split(line)[2:])
+    assert args.goal_speed == 0.5 and args.random_walls == 3 and args.seed == 4
+
+
 def _straight_look(env, pose, direction, size, max_range=None):
     """The beam as it was before fields of view: one straight ray per row or
     column of the body, in that order."""
@@ -1163,7 +1201,9 @@ def test_exploration_rises_during_a_run():
 
 def test_default_tracker_splits_assumptions_from_progress():
     tracker = default_tracker()
-    assert [p.name for p in tracker.progress_checkers] == ["exploration", "exploration_is_fast_enough"]
+    assert [p.name for p in tracker.progress_checkers] == [
+        "exploration", "exploration_is_fast_enough", "goal_distance_change",
+    ]
     assert {a.name for a in tracker.assumptions} == {
         "planned_path_clear", "has_power_for_plan", "belief_matches_world",
         "goal_stays_put", "one_goal", "power_above_reserve",
@@ -1189,6 +1229,38 @@ def test_progress_checkers_are_never_broken():
     with pytest.raises(KeyError):
         tracker.is_broken("agent", "always_zero")
     assert sim.result().progress["agent"]["always_zero"] == ProgressSummary(0.0, 0.0, 0.0)
+
+
+def test_goal_distance_change_sums_the_differences_in_distance():
+    from toy_tracking.assumptions import GoalDistanceChange
+
+    env = make_env(width=30, height=10, spawn=(1, 3), goal=(20, 3))  # 4x4 goal
+    agent = Simulation(env).agents[0]
+    checker = GoalDistanceChange()
+    assert checker(agent, env) == 0.0  # one distance: no differences yet
+    assert checker.distances[agent] == [19.0]  # centres at (3, 5) and (22, 5)
+    agent.pose = Pose(5, 6, agent.pose.heading)
+    assert checker(agent, env) == pytest.approx(np.hypot(15, 3) - 19)
+    agent.pose = Pose(1, 3, agent.pose.heading)  # back to the start
+    assert checker(agent, env) == pytest.approx(0.0)
+    assert checker.distances[agent] == pytest.approx([19.0, np.hypot(15, 3), 19.0])
+
+    env.clear(20, 3, 4, 4)  # no goal: nothing recorded
+    checker(agent, env)
+    assert len(checker.distances[agent]) == 3
+    checker.reset()
+    assert agent not in checker.distances
+
+
+def test_goal_distance_change_falls_as_the_agent_reaches_the_goal():
+    tracker = default_tracker()
+    sim = build_simulation(ScenarioConfig(MAPS / "one_wall.bmp"), tracker=tracker)
+    result = sim.run()
+    assert result.success
+    agent_distances = tracker.progress_checkers[-1].fn.distances[sim.agents[0]]
+    change = result.progress["agent"]["goal_distance_change"].final
+    assert change == pytest.approx(agent_distances[-1] - agent_distances[0])
+    assert change < 0
 
 
 def test_checker_names_are_unique_across_categories():
@@ -1226,11 +1298,16 @@ def test_explorer_forgets_other_goals_when_it_sees_one():
     assert (agent.belief.region(31, 3, 3, 4) == Cell.GOAL).all()  # joined to what it saw
 
 
-def test_tracker_rejects_out_of_range():
+def test_tracker_accepts_any_finite_value():
     tracker = AlignmentTracker()
-    tracker.add_assumption("bad", lambda a, e: 2.0)
+    tracker.add_assumption("big", lambda a, e: 2.0)
+    tracker.add_progress("negative", lambda a, e: -3.5, bounded=False)
     sim = Simulation(make_env(), tracker=tracker)
-    with pytest.raises(ValueError, match=r"\[0, 1\]"):
+    sim.step()
+    assert tracker.history["agent"]["big"].values == [2.0]
+    assert tracker.history["agent"]["negative"].values == [-3.5]
+    tracker.add_progress("nan", lambda a, e: float("nan"))
+    with pytest.raises(ValueError, match="finite"):
         sim.step()
 
 
@@ -1418,3 +1495,87 @@ def test_load_dataset_reads_older_logs_and_rejects_bad_columns(tmp_path):
     path.write_text("run,ticks,name\n0,1,agent\n")
     with pytest.raises(ValueError, match="moves"):
         load_dataset(path)
+
+
+def _can_open_tk() -> bool:
+    try:
+        import tkinter
+
+        tkinter.Tk().destroy()
+        return True
+    except Exception:
+        return False
+
+
+@pytest.mark.skipif(not _can_open_tk(), reason="needs tkinter and a display (for example xvfb-run)")
+def test_settings_window_keeps_unsaved_edits():
+    import multiprocessing
+
+    from toy_tracking.settings import form_values
+    from toy_tracking.settings_window import SettingsWindow
+
+    ours, theirs = multiprocessing.Pipe()
+    window = SettingsWindow(theirs)
+    try:
+        values = form_values(ScenarioConfig(MAPS / "turns.bmp"), 0)
+        window.show({"values": values, "status": "", "error": False})
+        assert window.vars["goal_speed"].get() == "0"
+
+        window.vars["vision.fov_degrees"].set("60")  # edited, not applied
+        window.send(restart=False)
+        message = ours.recv()
+        assert message["type"] == "apply" and message["values"]["vision.fov_degrees"] == "60"
+
+        # Rejected: the edit stays, and the error shows under its field.
+        window.show({"values": values, "status": "needs a max_range", "error": True,
+                     "field": "vision.max_range"})
+        assert window.vars["vision.fov_degrees"].get() == "60"
+        assert window.field_errors["vision.max_range"].cget("text") == "needs a max_range"
+        assert window.field_errors["vision.max_range"].winfo_manager() == "grid"
+        assert not window.field_errors["goal_speed"].winfo_manager()
+
+        # A setting changed elsewhere updates its field; other edits stay.
+        window.show({"values": {**values, "goal_speed": "0.4"}, "status": "", "error": False})
+        assert window.vars["goal_speed"].get() == "0.4"
+        assert window.vars["vision.fov_degrees"].get() == "60"
+        assert not window.field_errors["vision.max_range"].winfo_manager()
+
+        window.revert()  # puts everything back
+        assert window.vars["vision.fov_degrees"].get() == "0"
+    finally:
+        window.root.destroy()
+
+
+def test_walls_that_stop_moving_are_not_shown_as_edits():
+    from toy_tracking.viewer import ADDED_WALL, REMOVED_WALL, _render
+
+    config = ScenarioConfig(MAPS / "big.bmp", moving_walls=0.5, wall_speed=0.7, max_ticks=500)
+    sim = build_simulation(config, np.random.default_rng(1))
+
+    def highlighted():
+        now = np.zeros(sim.environment.grid.shape, bool)
+        for body in sim.bodies:
+            if body.kind == Cell.WALL:
+                now[body.cells[:, 0], body.cells[:, 1]] = True
+        rgb = np.array(_render(sim.environment, sim.original, False, moving=(now, sim.moved)))[..., :3]
+        return {
+            name: int((rgb == np.array(color)).all(axis=2).sum())
+            for name, color in (("added", ADDED_WALL), ("removed", REMOVED_WALL))
+        }
+
+    for _ in range(30):
+        sim.step()
+    walls = sim.environment.grid == Cell.WALL
+    assert (walls != (sim.original.grid == Cell.WALL)).any()  # walls have moved
+    for share in (0.2, 0.0):  # walls stop where they are, then others are chosen
+        sim.update_config(moving_walls=share)
+        for _ in range(10):
+            sim.step()
+        assert highlighted() == {"added": 0, "removed": 0}
+    assert not [b for b in sim.bodies if b.kind == Cell.WALL]
+
+    # A wall painted by hand where a wall once moved is still an edit.
+    ys, xs = np.nonzero(sim.moved & (sim.environment.grid == Cell.EMPTY))
+    sim.environment.add_wall(int(xs[0]), int(ys[0]))
+    sim.mark_painted([(int(xs[0]), int(ys[0]))], wall=True)
+    assert highlighted() == {"added": 1, "removed": 0}

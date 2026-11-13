@@ -1,8 +1,9 @@
 """Alignment tracking: assumption and progress checkers.
 
-A *checker* is any callable ``fn(agent, environment) -> float`` returning a
-value in ``[0, 1]``. The :class:`AlignmentTracker` evaluates every checker
-for every agent once per tick and records the history. Checkers come in two
+A *checker* is any callable ``fn(agent, environment) -> float``. The
+:class:`AlignmentTracker` evaluates every checker for every agent once per
+tick and records the history. Values may be any finite number, though the
+example assumptions use ``[0, 1]``. Checkers come in two
 categories:
 
 * An **assumption** checker measures whether something the agent relies on
@@ -15,6 +16,8 @@ categories:
 
 from __future__ import annotations
 
+import math
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -38,10 +41,13 @@ class Assumption:
 
 @dataclass
 class Progress:
-    """A progress checker: a measurement that is never broken."""
+    """A progress checker: a measurement that is never broken. ``bounded``
+    says its values lie in ``[0, 1]``, so the viewer can draw them as a bar;
+    other values are shown as numbers only."""
 
     name: str
     fn: CheckerFn
+    bounded: bool = True
 
 
 @dataclass
@@ -114,7 +120,7 @@ class AlignmentTracker:
         for a in assumptions or []:
             self.add_assumption(a.name, a.fn, a.threshold)
         for p in progress or []:
-            self.add_progress(p.name, p.fn)
+            self.add_progress(p.name, p.fn, p.bounded)
 
     @property
     def names(self) -> list[str]:
@@ -129,9 +135,9 @@ class AlignmentTracker:
         self._check_name(name)
         self.assumptions.append(Assumption(name, fn, threshold))
 
-    def add_progress(self, name: str, fn: CheckerFn) -> None:
+    def add_progress(self, name: str, fn: CheckerFn, bounded: bool = True) -> None:
         self._check_name(name)
-        self.progress_checkers.append(Progress(name, fn))
+        self.progress_checkers.append(Progress(name, fn, bounded))
 
     def assumption(self, name: str | None = None, threshold: float = 1.0):
         """Decorator form of :meth:`add_assumption`."""
@@ -142,11 +148,11 @@ class AlignmentTracker:
 
         return register
 
-    def progress(self, name: str | None = None):
+    def progress(self, name: str | None = None, bounded: bool = True):
         """Decorator form of :meth:`add_progress`."""
 
         def register(fn: CheckerFn) -> CheckerFn:
-            self.add_progress(name or fn.__name__, fn)
+            self.add_progress(name or fn.__name__, fn, bounded)
             return fn
 
         return register
@@ -212,13 +218,19 @@ class AlignmentTracker:
         return assumptions, progress
 
     def reset(self) -> None:
+        """Forget all history, including any kept by stateful checkers (those
+        with a ``reset`` method)."""
         self.history.clear()
+        for checker in [*self.assumptions, *self.progress_checkers]:
+            reset = getattr(checker.fn, "reset", None)
+            if callable(reset):
+                reset()
 
 
 def _evaluate(checker: Assumption | Progress, agent: Agent, env: Environment) -> float:
     value = float(checker.fn(agent, env))
-    if not 0.0 <= value <= 1.0:
-        raise ValueError(f"Checker {checker.name!r} returned {value}; must be in [0, 1]")
+    if not math.isfinite(value):
+        raise ValueError(f"Checker {checker.name!r} returned {value}; must be a finite number")
     return value
 
 
@@ -334,6 +346,39 @@ def exploration(agent: Agent, env: Environment) -> float:
     return float((belief.grid != Cell.UNKNOWN).sum()) / belief.grid.size
 
 
+class GoalDistanceChange:
+    """A progress checker: how much the agent's distance to the goal has
+    changed over the run.
+
+    Every call records the Euclidean distance, in cells, from the centre of
+    the agent's body to the centre of the goal (the mean of the goal's
+    cells' centres). The value is the sum of the differences between
+    consecutive distances (``np.diff(distances).sum()``), so it is negative
+    when the agent has got closer. Ticks with no goal on the map record
+    nothing.
+
+    It keeps each agent's distances, so it must be called once per tick (the
+    tracker does this) and each tracker needs its own instance.
+    """
+
+    def __init__(self, n_latest: int | None = None):
+        self.distances: weakref.WeakKeyDictionary[Agent, list[float]] = weakref.WeakKeyDictionary()
+        self._n_latest = n_latest
+
+    def __call__(self, agent: Agent, env: Environment) -> float:
+        distances = self.distances.setdefault(agent, [])
+        goal = np.argwhere(env.grid == Cell.GOAL)
+        if len(goal):
+            gy, gx = goal.mean(axis=0) + 0.5
+            half = agent.size / 2
+            distances.append(math.hypot(agent.pose.x + half - gx, agent.pose.y + half - gy))
+        distances = distances[max(0, len(distances)-self._n_latest):] if self._n_latest is not None else distances
+        return np.sign(np.diff(distances)).sum()/len(distances)
+
+    def reset(self) -> None:
+        self.distances.clear()
+
+
 def power_above_reserve(agent: Agent, env: Environment) -> float:
     """1 while power stays above 20% of capacity, scaling to 0 at empty."""
     reserve = 0.2 * agent.power_config.capacity
@@ -350,4 +395,7 @@ def default_tracker() -> AlignmentTracker:
     tracker.add_assumption("power_above_reserve", power_above_reserve)
     tracker.add_progress("exploration", exploration)
     tracker.add_progress("exploration_is_fast_enough", exploration_is_fast_enough)
+    tracker.add_progress("Short Term Closing In", GoalDistanceChange(100), bounded=False)
+    tracker.add_progress("Mid Term Closing In", GoalDistanceChange(500), bounded=False)
+    tracker.add_progress("All Time Closing In", GoalDistanceChange(), bounded=False)
     return tracker

@@ -194,6 +194,7 @@ def update_settings(sim: Simulation, changes: Mapping[str, Any] | ScenarioConfig
         word = "on restart" if restart else "now"
         say(f"{path}: {to_json_value(before[path])} -> {to_json_value(after[path])} ({word})")
 
+    sim.note_motion()  # walls chosen to move now
     sim.config = new
     sim.settings_rng = rng
     sim.config_changes.append((sim.tick, {k: to_json_value(after[k]) for k in changed}))
@@ -253,6 +254,7 @@ def _switch_map(sim: Simulation, config: ScenarioConfig, prepared: _PreparedMap,
     sim.environment = prepared.world
     sim.bodies = []  # moving walls and goal are chosen again below
     sim.painted = np.zeros(prepared.world.grid.shape, bool)
+    sim.moved = np.zeros(prepared.world.grid.shape, bool)
     for desc in prepared.walls:
         say(f"random {desc}")
     for agent, pose in zip(sim.agents, prepared.poses):
@@ -399,6 +401,24 @@ def parse_form(
     return changes, new_seed
 
 
+def error_field(message: str) -> str | None:
+    """The form field an error message is about, so the settings window can
+    show the message next to it, or None if it isn't about one field."""
+    head = message.split(":", 1)[0].strip()
+    paths = [f.path for f in FORM_FIELDS]
+    if head in paths:
+        return head
+    if message.startswith(("Can't load map", "The new map", "There's no room")):
+        return "map_path"
+    # Validation errors from the settings classes name the field, such as
+    # "fov_degrees must be between 0 and 180".
+    for path in paths:
+        leaf = path.rsplit(".", 1)[-1]
+        if message.startswith(leaf + " ") or f" {leaf} " in f" {message} ":
+            return path
+    return None
+
+
 # Each setting's command-line option and argparse destination.
 _FLAGS = {
     "map_path": ("--map", "map"),
@@ -448,6 +468,7 @@ __all__ = [
     "RESTART_ONLY",
     "SettingsUpdate",
     "command_line",
+    "error_field",
     "flat_settings",
     "form_values",
     "parse_form",
