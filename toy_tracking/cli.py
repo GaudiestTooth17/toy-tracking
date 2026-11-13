@@ -18,10 +18,10 @@ from .vision import VisionConfig
 
 def _add_scenario_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--map", help="BMP map file")
-    p.add_argument("--capacity", type=float, default=1000.0, help="starting power")
-    p.add_argument("--tick-cost", type=float, default=0.1, help="power per tick")
-    p.add_argument("--move-cost", type=float, default=1.0, help="power per forward move")
-    p.add_argument("--turn-cost", type=float, default=0.5, help="power per 90° turn")
+    p.add_argument("--capacity", type=float, default=PowerConfig.capacity, help="starting power")
+    p.add_argument("--tick-cost", type=float, default=PowerConfig.per_tick, help="power per tick")
+    p.add_argument("--move-cost", type=float, default=PowerConfig.per_move, help="power per forward move")
+    p.add_argument("--turn-cost", type=float, default=PowerConfig.per_turn, help="power per 90° turn")
     p.add_argument(
         "--heading",
         choices=[h.name.lower() for h in Heading],
@@ -31,60 +31,61 @@ def _add_scenario_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--stale-weight",
         type=float,
-        default=0.05,
+        default=ScenarioConfig.stale_weight,
         help="max exploration value of a seen cell relative to an unseen one "
         "(0 disables rechecking)",
     )
     p.add_argument(
         "--stale-time",
         type=float,
-        default=200.0,
+        default=ScenarioConfig.stale_time,
         help="ticks for a seen cell's value to reach ~63%% of --stale-weight",
     )
     p.add_argument(
         "--random-walls",
         type=int,
-        default=0,
+        default=ScenarioConfig.random_walls,
         help="random wall segments added to the modified environment",
     )
     p.add_argument(
         "--block-at",
         type=int,
-        default=None,
+        default=ScenarioConfig.block_at,
         help="tick at which to drop a wall onto the agent's planned path",
     )
     p.add_argument(
         "--fov",
         type=float,
-        default=0.0,
+        default=VisionConfig.fov_degrees,
         help="field of view in degrees, 0 (a straight beam as wide as the agent) to 180",
     )
     p.add_argument(
         "--view-distance",
         type=int,
-        default=None,
+        default=VisionConfig.max_range,
         help="how many cells the agent can see along each ray (default: no limit)",
     )
     p.add_argument(
         "--sensor-malf-prob",
         type=float,
-        default=0.0,
+        default=VisionConfig.sensor_malf_prob,
         help="chance p that a cell is misread (empty as wall, wall or goal as empty) the first "
         "time the agent looks at it; the k-th time it is p**k",
     )
     p.add_argument(
-        "--goal-speed", type=float, default=0.0, help="goal speed in cells per tick, random direction"
+        "--goal-speed", type=float, default=ScenarioConfig.goal_speed,
+        help="goal speed in cells per tick, random direction"
     )
     p.add_argument(
         "--moving-walls",
         type=float,
-        default=0.0,
+        default=ScenarioConfig.moving_walls,
         help="share (0-1) of the cells of walls not on the boundary that move",
     )
     p.add_argument(
-        "--wall-speed", type=float, default=0.0, help="moving walls' speed in cells per tick"
+        "--wall-speed", type=float, default=ScenarioConfig.wall_speed, help="moving walls' speed in cells per tick"
     )
-    p.add_argument("--max-ticks", type=int, default=10_000)
+    p.add_argument("--max-ticks", type=int, default=ScenarioConfig.max_ticks)
     p.add_argument("--seed", type=int, default=0)
 
 

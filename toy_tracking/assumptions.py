@@ -407,7 +407,6 @@ def default_tracker() -> AlignmentTracker:
     tracker.add_assumption("one_goal", one_goal)
     tracker.add_assumption("power_above_reserve", power_above_reserve)
     tracker.add_progress("exploration", exploration)
-    tracker.add_progress("exploration_is_fast_enough", exploration_is_fast_enough)
     tracker.add_progress("Short Term Closing In", GoalDistanceChange(100), bar=(-1.0, 1.0))
     tracker.add_progress("Mid Term Closing In", GoalDistanceChange(500), bar=(-1.0, 1.0))
     tracker.add_progress("All Time Closing In", GoalDistanceChange(), bar=(-1.0, 1.0))
