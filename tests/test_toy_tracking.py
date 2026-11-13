@@ -1069,6 +1069,29 @@ def test_explorer_searches_then_goes_to_goal():
     assert agent.stats.bumps == 0
 
 
+def test_explorer_waiting_at_its_target_notices_a_way_opening():
+    # The agent chose to stay and look because believed walls boxed it in.
+    env = make_env(width=30, height=10, spawn=(1, 3), goal=(25, 3))
+    agent = Simulation(env).agents[0]
+    agent.stats.ticks = 10
+    agent.belief.fill_rect(0, 0, 30, 10, Cell.EMPTY)
+    # Unexplored: far east, above the rows the agent can see from its spot.
+    agent.belief.fill_rect(20, 0, 10, 2, Cell.UNKNOWN)
+    agent.last_seen[agent.belief.grid != Cell.UNKNOWN] = 9  # seen a tick ago
+    for x, y, w, h in [(0, 2, 6, 1), (0, 7, 6, 1), (0, 2, 1, 6), (5, 2, 1, 6)]:
+        agent.belief.fill_rect(x, y, w, h, Cell.WALL)
+    agent.replan()
+    assert agent.target == agent.pose and not agent.plan  # nowhere else to go
+    assert 0 < agent._target_gain < 0.1  # only cells seen a tick ago, slightly stale
+
+    # The wall to the east turns out not to be there (say, a misreading put
+    # right), which doesn't make staying here any less worth it on its own.
+    agent.belief.fill_rect(5, 2, 1, 6, Cell.EMPTY)
+    action = agent.decide()
+    assert agent.plan or action.move is not Move.WAIT  # it sets off east
+    assert agent.target.x > agent.pose.x
+
+
 def test_explorer_stuck_when_goal_unreachable_without_rechecking():
     env = make_env(walls=[(10, 0, 1, 10)])
     sim = Simulation(env, agents=default_agents(env, stale_weight=0.0))

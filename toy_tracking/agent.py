@@ -311,6 +311,10 @@ class ExplorerAgent(Agent):
             self.needs_replan
             or not self.path_valid()
             or (gains is not None and self._target_exhausted(gains))
+            # Standing at its target, the agent reconsiders every tick: what
+            # it has seen since choosing it may have opened somewhere better
+            # to go, which the target's own value wouldn't show.
+            or (self.mode is Mode.EXPLORE and not self.plan)
         ):
             self.replan(gains)
             if self.mode is Mode.GO_TO_GOAL:
