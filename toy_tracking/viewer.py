@@ -610,14 +610,31 @@ class SimulationViewer(arcade.Window):
                 value = h.latest if h and h.latest is not None else 0.0
                 self._label(f"p-{agent.name}-{p.name}", p.name, right_x + 20, y, TEXT, 10)
                 value_x = bar_x
-                if p.bounded:
-                    # Values outside [0, 1] fill the bar to its nearer end.
-                    fill = min(1.0, max(0.0, value))
-                    arcade.draw_lrbt_rectangle_filled(bar_x, bar_x + bar_w, y - 2, y + 10, (60, 63, 72))
-                    arcade.draw_lrbt_rectangle_filled(bar_x, bar_x + bar_w * fill, y - 2, y + 10, PROGRESS)
+                if p.bar is not None:
+                    self._draw_range_bar(bar_x, bar_w, y, value, *p.bar)
                     value_x = bar_x + bar_w + 10
                 self._label(f"pv-{agent.name}-{p.name}", f"{value:.5f}", value_x, y, MUTED, 10)
             y = min(y, bottom)
+
+    def _draw_range_bar(
+        self, x: float, w: float, y: float, value: float, low: float, high: float
+    ) -> None:
+        """A bar for ``value`` on the range ``low`` to ``high``, filled from 0
+        (or the end of the range nearer to 0) to the value. Values outside the
+        range fill to the nearer end. If 0 is inside the range, small ticks
+        above and below the bar mark it."""
+
+        def at(v: float) -> float:
+            return x + w * (min(high, max(low, v)) - low) / (high - low)
+
+        arcade.draw_lrbt_rectangle_filled(x, x + w, y - 2, y + 10, (60, 63, 72))
+        start, end = sorted((at(0.0), at(value)))
+        if end > start:
+            arcade.draw_lrbt_rectangle_filled(start, end, y - 2, y + 10, PROGRESS)
+        if low < 0 < high:
+            zero = at(0.0)
+            arcade.draw_line(zero, y + 11, zero, y + 15, TEXT, 1)
+            arcade.draw_line(zero, y - 7, zero, y - 3, TEXT, 1)
 
     def _tracker_lines(self) -> int:
         """Lines per agent for the checkers: the taller of the two columns,

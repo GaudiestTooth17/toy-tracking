@@ -69,7 +69,8 @@ def _add_scenario_args(p: argparse.ArgumentParser) -> None:
         "--sensor-malf-prob",
         type=float,
         default=0.0,
-        help="chance that each cell the agent looks at is misread (empty as wall, wall or goal as empty)",
+        help="chance p that a cell is misread (empty as wall, wall or goal as empty) the first "
+        "time the agent looks at it; the k-th time it is p**k",
     )
     p.add_argument(
         "--goal-speed", type=float, default=0.0, help="goal speed in cells per tick, random direction"

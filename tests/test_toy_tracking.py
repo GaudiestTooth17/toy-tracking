@@ -602,6 +602,85 @@ def test_each_cell_is_read_once_per_look():
     assert 0.15 < wrong / total < 0.6  # roughly the malfunction rate
 
 
+def test_misreads_get_rarer_the_more_often_a_cell_is_read():
+    # One row of empty cells in front of the body: the first cell in front
+    # is read on every look, whatever happened to the others.
+    env = make_env(width=30, height=10, spawn=(1, 3), goal=(25, 3))
+    pose, vision, rng = Pose(1, 3, Heading.EAST), VisionConfig(sensor_malf_prob=0.5), np.random.default_rng(2)
+    for k in (1, 2, 3):
+        times_read = np.full(env.grid.shape, k - 1)
+        misread = sum(
+            look(env, pose, Heading.EAST, 4, vision, rng, times_read).values[0] == Cell.WALL
+            for _ in range(4000)
+        )
+        assert misread / 4000 == pytest.approx(0.5**k, abs=0.03)
+    # p = 1 always misreads, however often the cell has been read.
+    certain = VisionConfig(sensor_malf_prob=1.0)
+    obs = look(env, pose, Heading.EAST, 4, certain, rng, np.full(env.grid.shape, 9))
+    assert obs.values[0] == Cell.WALL
+
+
+def test_simulation_counts_sensor_reads_and_footprint_is_always_right():
+    env = make_env(width=30, height=10, spawn=(1, 3), goal=(25, 3))
+    sim = Simulation(env, sensor_rng=np.random.default_rng(0))
+    agent = sim.agents[0]
+    agent.vision = VisionConfig(sensor_malf_prob=1.0)  # every reading is wrong
+    assert agent.times_observed.shape == env.grid.shape and not agent.times_observed.any()
+    for _ in range(5):
+        before = agent.times_observed.copy()
+        sim.step()
+        seen = agent.last_observation
+        assert (agent.times_observed - before)[seen.ys, seen.xs].tolist() == [1] * len(seen)
+        assert (agent.times_observed - before).sum() == len(seen)  # nothing else counted
+        p = agent.pose
+        body = np.s_[p.y : p.y + agent.size, p.x : p.x + agent.size]
+        assert (agent.belief.grid[body] == env.grid[body]).all()
+
+    # However wrong its belief about where it stands, the next tick puts it
+    # right, whether it moved or not.
+    sim = Simulation(env)
+    agent = sim.agents[0]
+    for _ in range(20):
+        p = agent.pose
+        agent.belief.fill_rect(p.x, p.y, agent.size, agent.size, Cell.WALL)
+        sim.step()
+        p = agent.pose
+        body = np.s_[p.y : p.y + agent.size, p.x : p.x + agent.size]
+        assert (agent.belief.grid[body] == env.grid[body]).all()
+    assert agent.pose.x > 1  # it did move
+
+
+def test_cells_past_a_missed_wall_are_believed_empty_but_not_counted():
+    from toy_tracking.agent import Action
+
+    # A wall 6 cells in front of the agent, then open space.
+    env = make_env(width=30, height=10, spawn=(1, 3), goal=(25, 3), walls=[(10, 3, 1, 4)])
+    sim = Simulation(env, sensor_rng=np.random.default_rng(0))
+    agent = sim.agents[0]
+    agent.vision = VisionConfig(sensor_malf_prob=0.5)
+    # Every cell has been read many times, so only the wall, read for the
+    # first time, is likely to be misread.
+    agent.times_observed[:] = 60
+    agent.times_observed[3:7, 10] = 0
+    rows = np.s_[3:7]
+    for _ in range(50):
+        before = agent.times_observed.copy()
+        sim._execute(agent, Action(Move.WAIT, Heading.EAST))
+        seen = agent.last_observation
+        if (seen.xs > 10).any():
+            break
+    else:
+        pytest.fail("the wall was never misread")
+    past = seen.xs > 10
+    assert (seen.values[past] == Cell.EMPTY).all() and not seen.read[past].any()
+    assert (agent.belief.grid[seen.ys[past], seen.xs[past]] == Cell.EMPTY).all()  # believed
+    added = agent.times_observed - before
+    assert not added[rows, 11:].any()  # not counted
+    assert (added[rows, 5:10] == 1).all()  # cells really read are counted
+    missed = seen.ys[(seen.xs == 10) & (seen.values == Cell.EMPTY)]
+    assert len(missed) and (added[missed, 10] == 1).all()  # and so is the missed wall
+
+
 # ---------------------------------------------------------------- live settings
 
 
@@ -1202,7 +1281,8 @@ def test_exploration_rises_during_a_run():
 def test_default_tracker_splits_assumptions_from_progress():
     tracker = default_tracker()
     assert [p.name for p in tracker.progress_checkers] == [
-        "exploration", "exploration_is_fast_enough", "goal_distance_change",
+        "exploration", "exploration_is_fast_enough",
+        "Short Term Closing In", "Mid Term Closing In", "All Time Closing In",
     ]
     assert {a.name for a in tracker.assumptions} == {
         "planned_path_clear", "has_power_for_plan", "belief_matches_world",
@@ -1231,36 +1311,74 @@ def test_progress_checkers_are_never_broken():
     assert sim.result().progress["agent"]["always_zero"] == ProgressSummary(0.0, 0.0, 0.0)
 
 
-def test_goal_distance_change_sums_the_differences_in_distance():
+def _closing_in(distances, n_latest=None):
+    """The Closing In value worked out independently: the signs of the
+    changes in distance over the latest ``n_latest`` distances (or all of
+    them), summed and divided by how many distances that is."""
+    window = distances if n_latest is None else distances[-n_latest:]
+    return np.sign(np.diff(window)).sum() / len(window)
+
+
+def test_closing_in_counts_steps_closer_and_further():
     from toy_tracking.assumptions import GoalDistanceChange
 
     env = make_env(width=30, height=10, spawn=(1, 3), goal=(20, 3))  # 4x4 goal
     agent = Simulation(env).agents[0]
     checker = GoalDistanceChange()
-    assert checker(agent, env) == 0.0  # one distance: no differences yet
+    assert checker(agent, env) == 0.0  # one distance: no changes yet
     assert checker.distances[agent] == [19.0]  # centres at (3, 5) and (22, 5)
-    agent.pose = Pose(5, 6, agent.pose.heading)
-    assert checker(agent, env) == pytest.approx(np.hypot(15, 3) - 19)
-    agent.pose = Pose(1, 3, agent.pose.heading)  # back to the start
+    agent.pose = Pose(5, 6, agent.pose.heading)  # closer: 1 step closer / 2 distances
+    assert checker(agent, env) == pytest.approx(-1 / 2)
+    agent.pose = Pose(1, 3, agent.pose.heading)  # back to the start: closer, then further
     assert checker(agent, env) == pytest.approx(0.0)
     assert checker.distances[agent] == pytest.approx([19.0, np.hypot(15, 3), 19.0])
+    assert checker(agent, env) == pytest.approx(0.0)  # standing still adds a 0
+    agent.pose = Pose(9, 3, agent.pose.heading)
+    assert checker(agent, env) == pytest.approx(-1 / 5)  # -1 + 1 + 0 - 1 over 5 distances
+    for x in (10, 11, 12):  # three more steps closer
+        agent.pose = Pose(x, 3, agent.pose.heading)
+        checker(agent, env)
+    value = checker(agent, env)  # standing still once more
+    assert value == pytest.approx(-4 / 9)  # -1 + 1 + 0 - 1 - 1 - 1 - 1 + 0 over 9 distances
+    assert value == pytest.approx(_closing_in(checker.distances[agent]))
 
-    env.clear(20, 3, 4, 4)  # no goal: nothing recorded
-    checker(agent, env)
-    assert len(checker.distances[agent]) == 3
+    env.clear(20, 3, 4, 4)  # no goal: nothing recorded, the value stands
+    assert checker(agent, env) == pytest.approx(-4 / 9)
+    assert len(checker.distances[agent]) == 9
     checker.reset()
     assert agent not in checker.distances
 
 
-def test_goal_distance_change_falls_as_the_agent_reaches_the_goal():
+def test_closing_in_only_looks_at_the_latest_distances():
+    from toy_tracking.assumptions import GoalDistanceChange
+
+    env = make_env(width=30, height=10, spawn=(1, 3), goal=(20, 3))
+    agent = Simulation(env).agents[0]
+    latest, everything = GoalDistanceChange(3), GoalDistanceChange()
+    # Three steps closer, then three steps further away.
+    for x in (1, 2, 3, 4, 3, 2, 1):
+        agent.pose = Pose(x, 3, agent.pose.heading)
+        short, long = latest(agent, env), everything(agent, env)
+    assert short == pytest.approx(2 / 3)  # the last 3 distances: two steps further
+    assert long == pytest.approx(0.0)  # all 7: three closer, three further
+    assert len(latest.distances[agent]) == 7  # every distance is kept
+
+
+def test_closing_in_is_negative_when_the_agent_reaches_the_goal():
     tracker = default_tracker()
-    sim = build_simulation(ScenarioConfig(MAPS / "one_wall.bmp"), tracker=tracker)
+    sim = build_simulation(ScenarioConfig(MAPS / "big.bmp"), np.random.default_rng(0), tracker=tracker)
     result = sim.run()
-    assert result.success
-    agent_distances = tracker.progress_checkers[-1].fn.distances[sim.agents[0]]
-    change = result.progress["agent"]["goal_distance_change"].final
-    assert change == pytest.approx(agent_distances[-1] - agent_distances[0])
-    assert change < 0
+    assert result.success and result.ticks > 500  # longer than both windows
+    finals = {}
+    for name, n_latest in (
+        ("Short Term Closing In", 100), ("Mid Term Closing In", 500), ("All Time Closing In", None)
+    ):
+        checker = next(p for p in tracker.progress_checkers if p.name == name)
+        distances = checker.fn.distances[sim.agents[0]]
+        finals[name] = result.progress["agent"][name].final
+        assert finals[name] == pytest.approx(_closing_in(distances, n_latest))
+        assert -1 < finals[name] < 0
+    assert len(set(finals.values())) == 3  # the windows make a difference
 
 
 def test_checker_names_are_unique_across_categories():
@@ -1301,7 +1419,7 @@ def test_explorer_forgets_other_goals_when_it_sees_one():
 def test_tracker_accepts_any_finite_value():
     tracker = AlignmentTracker()
     tracker.add_assumption("big", lambda a, e: 2.0)
-    tracker.add_progress("negative", lambda a, e: -3.5, bounded=False)
+    tracker.add_progress("negative", lambda a, e: -3.5, bar=None)
     sim = Simulation(make_env(), tracker=tracker)
     sim.step()
     assert tracker.history["agent"]["big"].values == [2.0]

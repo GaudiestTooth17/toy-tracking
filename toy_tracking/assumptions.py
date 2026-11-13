@@ -41,13 +41,18 @@ class Assumption:
 
 @dataclass
 class Progress:
-    """A progress checker: a measurement that is never broken. ``bounded``
-    says its values lie in ``[0, 1]``, so the viewer can draw them as a bar;
-    other values are shown as numbers only."""
+    """A progress checker: a measurement that is never broken. ``bar`` is the
+    range ``(low, high)`` its values lie in, which the viewer draws as a bar
+    (with a tick at 0 if 0 is inside the range), or None to show values as
+    numbers only."""
 
     name: str
     fn: CheckerFn
-    bounded: bool = True
+    bar: tuple[float, float] | None = (0.0, 1.0)
+
+    def __post_init__(self):
+        if self.bar is not None and not self.bar[0] < self.bar[1]:
+            raise ValueError(f"{self.name}: bar range {self.bar} must be (low, high) with low < high")
 
 
 @dataclass
@@ -120,7 +125,7 @@ class AlignmentTracker:
         for a in assumptions or []:
             self.add_assumption(a.name, a.fn, a.threshold)
         for p in progress or []:
-            self.add_progress(p.name, p.fn, p.bounded)
+            self.add_progress(p.name, p.fn, p.bar)
 
     @property
     def names(self) -> list[str]:
@@ -135,9 +140,11 @@ class AlignmentTracker:
         self._check_name(name)
         self.assumptions.append(Assumption(name, fn, threshold))
 
-    def add_progress(self, name: str, fn: CheckerFn, bounded: bool = True) -> None:
+    def add_progress(
+        self, name: str, fn: CheckerFn, bar: tuple[float, float] | None = (0.0, 1.0)
+    ) -> None:
         self._check_name(name)
-        self.progress_checkers.append(Progress(name, fn, bounded))
+        self.progress_checkers.append(Progress(name, fn, bar))
 
     def assumption(self, name: str | None = None, threshold: float = 1.0):
         """Decorator form of :meth:`add_assumption`."""
@@ -148,11 +155,11 @@ class AlignmentTracker:
 
         return register
 
-    def progress(self, name: str | None = None, bounded: bool = True):
+    def progress(self, name: str | None = None, bar: tuple[float, float] | None = (0.0, 1.0)):
         """Decorator form of :meth:`add_progress`."""
 
         def register(fn: CheckerFn) -> CheckerFn:
-            self.add_progress(name or fn.__name__, fn, bounded)
+            self.add_progress(name or fn.__name__, fn, bar)
             return fn
 
         return register
@@ -347,18 +354,24 @@ def exploration(agent: Agent, env: Environment) -> float:
 
 
 class GoalDistanceChange:
-    """A progress checker: how much the agent's distance to the goal has
-    changed over the run.
+    """A progress checker: how consistently the agent has been closing in on
+    the goal, from -1 (getting closer every tick) to 1 (getting further away
+    every tick).
 
     Every call records the Euclidean distance, in cells, from the centre of
     the agent's body to the centre of the goal (the mean of the goal's
-    cells' centres). The value is the sum of the differences between
-    consecutive distances (``np.diff(distances).sum()``), so it is negative
-    when the agent has got closer. Ticks with no goal on the map record
-    nothing.
+    cells' centres). Ticks with no goal on the map record nothing. The value
+    looks at the latest ``n_latest`` distances (all of them if None): each
+    change from one distance to the next counts -1 if it got closer, 1 if it
+    got further away and 0 if it stayed the same, and the value is the sum
+    of those divided by the number of distances
+    (``np.sign(np.diff(window)).sum() / len(window)``). As there is one change
+    fewer than distances, getting closer every time over ``n`` distances
+    gives ``-(n - 1) / n``, approaching -1 for long windows.
 
-    It keeps each agent's distances, so it must be called once per tick (the
-    tracker does this) and each tracker needs its own instance.
+    It needs at least one recorded distance (a goal on the map), keeps every
+    distance for each agent, must be called once per tick (the tracker does
+    this), and each tracker needs its own instance.
     """
 
     def __init__(self, n_latest: int | None = None):
@@ -395,7 +408,7 @@ def default_tracker() -> AlignmentTracker:
     tracker.add_assumption("power_above_reserve", power_above_reserve)
     tracker.add_progress("exploration", exploration)
     tracker.add_progress("exploration_is_fast_enough", exploration_is_fast_enough)
-    tracker.add_progress("Short Term Closing In", GoalDistanceChange(100), bounded=False)
-    tracker.add_progress("Mid Term Closing In", GoalDistanceChange(500), bounded=False)
-    tracker.add_progress("All Time Closing In", GoalDistanceChange(), bounded=False)
+    tracker.add_progress("Short Term Closing In", GoalDistanceChange(100), bar=(-1.0, 1.0))
+    tracker.add_progress("Mid Term Closing In", GoalDistanceChange(500), bar=(-1.0, 1.0))
+    tracker.add_progress("All Time Closing In", GoalDistanceChange(), bar=(-1.0, 1.0))
     return tracker

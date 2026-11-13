@@ -152,6 +152,11 @@ class Agent:
         self.status = AgentStatus.ACTIVE
         self.stats = AgentStats()
         self.last_observation: Observation | None = None
+        # How many times its sensor has read each cell (looking, not bumping
+        # or standing there). The simulation keeps it; the more often a cell
+        # has been read, the less likely a misreading (see
+        # toy_tracking.vision).
+        self.times_observed: np.ndarray | None = None
 
     @property
     def active(self) -> bool:

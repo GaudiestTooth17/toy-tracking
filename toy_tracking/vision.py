@@ -9,11 +9,14 @@ their corners block it. It stops at the first wall, which it sees, or after
 with the first cell outside the body. ``fov_degrees=0`` gives today's straight
 beam, as wide as the body.
 
-The sensor can malfunction: with probability ``sensor_malf_prob`` each cell in
-a look is misread, empty space as a wall and a wall or goal as empty space. A
-cell misread as a wall blocks the ray like a real wall. A real wall misread as
-empty lets the ray carry on, and every cell behind it on that ray reads as
-empty.
+The sensor can malfunction, misreading empty space as a wall and a wall or
+goal as empty space. With ``sensor_malf_prob`` ``p``, a cell the sensor is
+reading for the ``k``-th time is misread with probability ``p ** k``, so the
+more often a body has looked at a cell, the more reliable its reading. A
+cell misread as a wall blocks the ray like a real wall. A real wall misread
+as empty lets the ray carry on, and every cell behind it on that ray reads
+as empty. Those cells aren't really looked at, so they don't count as
+readings of them.
 
 The rays are worked out once per body size, field of view and range, as a
 prefix tree of cells (rays that start the same way share nodes), and reused
@@ -269,10 +272,17 @@ def perceived_cells(
     size: int,
     vision: VisionConfig,
     rng: np.random.Generator,
-) -> list[tuple[int, int, int]]:
-    """Like :func:`visible_cells`, but through a sensor that misreads each
-    cell with probability ``vision.sensor_malf_prob``. Returns
-    ``(x, y, value read)`` for each cell, once each.
+    times_read: np.ndarray | None = None,
+) -> list[tuple[int, int, int, bool]]:
+    """Like :func:`visible_cells`, but through a sensor that can misread
+    cells. Returns ``(x, y, value read, really read)`` for each cell, once
+    each: ``really read`` is False for a cell reached only past a missed
+    wall, which reads as empty without the sensor looking at it.
+
+    ``times_read[y, x]`` is how many times the sensor has read each cell
+    before (none if not given). With ``p = vision.sensor_malf_prob``, a cell
+    being read for the ``k``-th time (``k = times_read + 1``) is misread
+    with probability ``p ** k``.
 
     Each cell is read once per look, so every ray crossing it agrees. A ray
     stops at a cell read as a wall. A ray that passes a real wall (read as
@@ -307,7 +317,8 @@ def perceived_cells(
         if reading is None:
             truth = int(grid[cy, cx])
             reading = truth
-            if p and rng.random() < p:
+            k = 1 if times_read is None else int(times_read[cy, cx]) + 1
+            if p and rng.random() < p**k:
                 reading = wall if truth == empty else empty if truth in (wall, goal) else truth
             readings[cell] = reading
         if reading == wall:
@@ -315,8 +326,8 @@ def perceived_cells(
         else:
             path.append((end, int(grid[cy, cx]) == wall))
             i += 1
-    out = [(cx, cy, v) for (cx, cy), v in readings.items()]
-    out += [(cx, cy, empty) for cell in behind if cell not in readings for cx, cy in [cell]]
+    out = [(cx, cy, v, True) for (cx, cy), v in readings.items()]
+    out += [(cx, cy, empty, False) for cell in behind if cell not in readings for cx, cy in [cell]]
     return out
 
 

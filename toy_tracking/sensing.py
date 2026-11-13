@@ -13,11 +13,23 @@ from .vision import VisionConfig, perceived_cells, visible_cells
 
 @dataclass(frozen=True)
 class Observation:
-    """Cells an agent perceived this tick and their true contents."""
+    """Cells an agent perceived this tick and what it perceived there.
+
+    ``read`` marks the cells the sensor actually read. The others (only
+    after a wall was misread as empty) are believed empty without being
+    looked at, so they don't count as readings. None means every cell was
+    read.
+    """
 
     xs: np.ndarray
     ys: np.ndarray
     values: np.ndarray
+    read: np.ndarray | None = None
+
+    @property
+    def read_mask(self) -> np.ndarray:
+        """``read`` as a mask over the cells, all True if not given."""
+        return np.ones(len(self.xs), bool) if self.read is None else self.read
 
     @classmethod
     def from_cells(cls, env: Environment, cells: list[tuple[int, int]]) -> Observation:
@@ -36,6 +48,7 @@ def look(
     size: int,
     vision: VisionConfig | None = None,
     rng: np.random.Generator | None = None,
+    times_read: np.ndarray | None = None,
 ) -> Observation:
     """What the body sees looking out of its side facing ``direction``.
 
@@ -44,7 +57,9 @@ def look(
     column of the body). Each ray continues until it leaves the grid, hits a
     wall (which is seen, but nothing behind it) or has crossed
     ``vision.max_range`` cells. If ``vision.sensor_malf_prob`` is above 0,
-    cells can be misread, using ``rng`` (a new generator if not given). See
+    cells can be misread, using ``rng`` (a new generator if not given): a
+    cell read for the ``k``-th time (``times_read[y, x]`` is how many times
+    before) is misread with probability ``sensor_malf_prob ** k``. See
     :mod:`toy_tracking.vision`.
     """
     vision = vision or VisionConfig()
@@ -52,11 +67,12 @@ def look(
         cells = visible_cells(env.grid, pose.x, pose.y, int(direction), size, vision)
         return Observation.from_cells(env, cells)
     rng = rng if rng is not None else np.random.default_rng()
-    read = perceived_cells(env.grid, pose.x, pose.y, int(direction), size, vision, rng)
+    read = perceived_cells(env.grid, pose.x, pose.y, int(direction), size, vision, rng, times_read)
     return Observation(
         np.array([c[0] for c in read], dtype=np.intp),
         np.array([c[1] for c in read], dtype=np.intp),
         np.array([c[2] for c in read], dtype=env.grid.dtype),
+        np.array([c[3] for c in read], dtype=bool),
     )
 
 

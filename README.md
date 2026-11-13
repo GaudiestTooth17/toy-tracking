@@ -140,7 +140,7 @@ Settings changed during a run are saved too: `config_changes` lists each change 
 | `--block-at T` | – | at tick T, drop a wall onto the agent's planned path, or onto the true shortest path to the goal if the agent's own plan is too short |
 | `--fov` | 0 | field of view in degrees, from 0 (a straight beam as wide as the agent) to 180 |
 | `--view-distance` | no limit | how many cells the agent sees along each ray; required when `--fov` is above 0 |
-| `--sensor-malf-prob` | 0 | chance that each cell the agent looks at is misread (see below) |
+| `--sensor-malf-prob` | 0 | chance `p` that a cell is misread the first time the agent looks at it; the `k`-th time it's `p^k` (see below) |
 | `--goal-speed` | 0 | goal speed in cells per tick, in a random direction |
 | `--moving-walls` | 0 | share (0–1) of the cells of walls not on the map's boundary that move |
 | `--wall-speed` | 0 | moving walls' speed in cells per tick, each in its own random direction |
@@ -157,12 +157,12 @@ With `--goal-speed` above 0, all the goal cells move together. With `--moving-wa
 
 ### Sensor malfunctions
 
-With `--sensor-malf-prob p`, each cell in a look is misread with probability `p`, independently, and the same cell reads the same way for every ray in that look:
+With `--sensor-malf-prob p`, the more often the agent has looked at a cell, the less likely it is to misread it: the `k`-th time its sensor reads a cell, the reading is wrong with probability `p^k` (so `p` the first time, `p²` the second, and so on). Since each reading replaces the last, the chance that the agent's belief about a cell it has looked at `k` times is a misreading is `p^k`. Cells are misread independently, and the same cell reads the same way for every ray in that look:
 
 - Empty space read as a wall blocks the ray, just like a real wall.
-- A wall or goal read as empty doesn't stop the ray, and every cell behind it on that ray reads as empty. A cell that another ray reaches directly is read normally instead.
+- A wall or goal read as empty doesn't stop the ray, and every cell behind it on that ray reads as empty. A cell that another ray reaches directly is read normally instead. The agent believes those cells are empty, but they weren't really looked at, so they don't count towards `k`; the missed wall itself does.
 
-The bump sensor is always accurate. The agent doesn't know its sensor can be wrong, so it believes what it sees until it looks again. `belief_matches_world` measures the damage: it is the share of the cells the agent has a belief about that it believes correctly.
+The agent always knows the true contents of the cells its body covers: they are set right after it moves each tick and don't count as readings. The bump sensor is always accurate too. The agent doesn't know its sensor can be wrong, so it believes what it sees until it looks again. `belief_matches_world` measures the damage: it is the share of the cells the agent has a belief about that it believes correctly.
 
 ### Field of view and speed
 
@@ -218,14 +218,14 @@ print(result.assumptions)
 print(result.progress)
 ```
 
-`tracker.add_assumption(name, fn, threshold)` and `tracker.add_progress(name, fn)` do the same without decorators. A progress checker whose values aren't limited to [0, 1] should pass `bounded=False`, and the viewer then shows its value without a bar. Checker names must be unique across both categories.
+`tracker.add_assumption(name, fn, threshold)` and `tracker.add_progress(name, fn)` do the same without decorators. The viewer draws a progress checker's value as a bar from 0 to 1. A checker with another range passes it as `bar=(low, high)`, such as `bar=(-1, 1)`, and the bar fills from 0 towards the value, with small ticks above and below it marking 0. `bar=None` shows the value as a number only. Checker names must be unique across both categories.
 
-`toy_tracking/assumptions.py` contains example checkers and `default_tracker()`, which has `exploration`, `exploration_is_fast_enough` and `goal_distance_change` as progress checkers and the rest as assumptions. Checker functions are given the true environment, so they can compare what the agent believes with what is really there. Some of the examples:
+`toy_tracking/assumptions.py` contains example checkers and `default_tracker()`, which has `exploration`, `exploration_is_fast_enough` and the three Closing In checkers as progress checkers and the rest as assumptions. Checker functions are given the true environment, so they can compare what the agent believes with what is really there. Some of the examples:
 
 - `goal_stays_put` is 1 until the agent has seen the goal, then `1 - pixels_moved / view_distance` (never below 0). `pixels_moved` is how far, horizontally plus vertically, the goal is from where the agent believes it is, and `view_distance` is the agent's view distance (or, with no limit, the longest a ray can be on the map). It drops straight to 0 once the goal is entirely in cells the agent has explored but believes aren't goal, and the formula applies again as soon as the agent believes any of the goal's real cells is goal.
 - `exploration_is_fast_enough` estimates the power needed to explore the rest of the map at the rate so far (the mean power per cell explored, times the cells still unexplored) and is 1 while the agent has at least that much power left, 0 otherwise.
 - `exploration` is the share of the map the agent has explored: the cells it has any belief about divided by all the cells in the map.
-- `goal_distance_change` records the Euclidean distance from the centre of the agent to the centre of the goal every tick and is the sum of the differences between consecutive distances (`np.diff(distances).sum()`), which is negative once the agent is closer than it started.
+- **Short Term Closing In**, **Mid Term Closing In** and **All Time Closing In** (`GoalDistanceChange`) show how consistently the agent is getting closer to the goal, over the last 100 ticks, the last 500 ticks and the whole run. Each tick they record the Euclidean distance from the centre of the agent to the centre of the goal. Each change from one distance to the next counts -1 if it got closer, 1 if it got further away and 0 if it stayed the same, and the value is their sum divided by the number of distances (`np.sign(np.diff(window)).sum() / len(window)`). So it runs from -1 (always closing in) to 1 (always moving away); over `n` distances the extremes are `±(n - 1) / n`. The viewer shows them as bars from -1 to 1 with 0 marked.
 - `one_goal` is 1 when there is exactly one goal, `1/n` for `n` separate goals and 0 for none: the explorer's assumption that there's only one.
 
 To change the environment in code, edit `sim.environment` (for example with `add_wall`, `clear` or `set`), or use `sim.schedule(tick, fn)` to apply a change at a given tick. `sim.original` is never modified.

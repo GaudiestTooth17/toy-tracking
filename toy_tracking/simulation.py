@@ -12,7 +12,7 @@ import numpy as np
 from .assumptions import AlignmentTracker, AssumptionSummary, ProgressSummary
 from .dynamics import MovingBody
 from .environment import Cell, Environment
-from .sensing import look, touch
+from .sensing import Observation, look, touch
 from .vision import VisionConfig
 
 if TYPE_CHECKING:
@@ -108,6 +108,9 @@ class Simulation:
         self.original = original
         self.environment = environment if environment is not None else original.copy()
         self.agents = agents if agents is not None else default_agents(original)
+        for agent in self.agents:
+            if agent.times_observed is None:
+                agent.times_observed = np.zeros(self.environment.grid.shape, dtype=np.int64)
         self.tracker = tracker or AlignmentTracker()
         self.max_ticks = max_ticks
         self.config = config
@@ -240,10 +243,22 @@ class Simulation:
         else:
             agent.stats.waits += 1
 
+        # The agent always knows what is under it.
+        self.sense_footprint(agent)
         agent.look = action.look
-        agent.observe(
-            look(self.environment, agent.pose, action.look, agent.size, agent.vision, self.sensor_rng)
+        seen = look(
+            self.environment,
+            agent.pose,
+            action.look,
+            agent.size,
+            agent.vision,
+            self.sensor_rng,
+            agent.times_observed,
         )
+        # Cells believed empty past a misread wall weren't really read.
+        read = seen.read_mask
+        agent.times_observed[seen.ys[read], seen.xs[read]] += 1
+        agent.observe(seen)
 
         agent.power -= cost
         agent.stats.power_used += cost
@@ -253,6 +268,13 @@ class Simulation:
         elif agent.power <= 0:
             agent.power = 0.0
             agent.status = AgentStatus.OUT_OF_POWER
+
+    def sense_footprint(self, agent: Agent) -> None:
+        """Give the agent the true contents of the cells its body covers.
+        This is never wrong and doesn't count as a sensor reading."""
+        s = agent.size
+        cells = [(agent.pose.x + i, agent.pose.y + j) for j in range(s) for i in range(s)]
+        agent.observe(Observation.from_cells(self.environment, cells))
 
     def _can_occupy(self, agent: Agent, pose: Pose) -> bool:
         s = agent.size
