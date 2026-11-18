@@ -50,6 +50,7 @@ from toy_tracking import HittingTime, PowerConfig  # noqa: E402
 from toy_tracking.assumptions import (  # noqa: E402
     TransitionFn,
     mk_transition_fn_attracted_to_goal,
+    mk_transition_fn_away_from_start
 )
 from toy_tracking.environment import Environment  # noqa: E402
 
@@ -60,8 +61,9 @@ TRANSITION_FNS: list[tuple[TransitionFn, str | None]] = [
     (mk_transition_fn_attracted_to_goal(1, .4), 'Attracted-1,.4'),
     (mk_transition_fn_attracted_to_goal(1, .3), 'Attracted-1,.3'),
     (mk_transition_fn_attracted_to_goal(1, .2), 'Attracted-1,.2'),
-    (mk_transition_fn_attracted_to_goal(1, .1), 'Attracted-1,.1'),
-    (mk_transition_fn_attracted_to_goal(1, .01), 'Attracted-1,.01'),
+    (mk_transition_fn_away_from_start(1, .4),   'Repulsed-1,.4'),
+    (mk_transition_fn_away_from_start(1, .3),   'Repulsed-1,.3'),
+    (mk_transition_fn_away_from_start(1, .2),   'Repulsed-1,.2'),
 ]
 #: Map files, relative to the repository root or absolute, e.g. 'maps/big.bmp'.
 MAPS: list[str | Path] = ['maps/big.bmp', 'maps/big_alt1.bmp', 'maps/big_alt2.bmp']

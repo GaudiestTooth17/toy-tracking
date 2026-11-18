@@ -453,6 +453,37 @@ class _PaddedGrids:
                 out[f, s : s + chunk] = np.einsum("kp,kp->p", field[cells], cell_visible)
         return out
 
+    def visible_union(
+        self, direction: int, px: np.ndarray, py: np.ndarray, field: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """``(seen, sums)``: a boolean ``(height, width)`` mask of the cells
+        any pose ``(px[i], py[i])`` sees looking in ``direction``, and for
+        each pose the sum of ``field`` (unpadded) over the cells it sees, as
+        :meth:`visible_sums` gives."""
+        st = self.stencils[direction]
+        base = ((py + self.margin) * self.width + (px + self.margin)).astype(np.int32)
+        node_index = (st.dy * self.width + st.dx).astype(np.int32)
+        cell_index = (st.cell_dy * self.width + st.cell_dx).astype(np.int32)
+        seen = np.zeros(len(self.open), bool)
+        flat = self.pad(field)
+        sums = np.zeros(len(px))
+        chunk = max(16, _CHUNK_ELEMENTS // len(node_index))
+        for s in range(0, len(px), chunk):
+            b = base[s : s + chunk]
+            at = node_index[:, None] + b[None, :]
+            opened = self.open[at]
+            reach = np.empty(at.shape, bool)
+            reach[st.roots] = True
+            for nodes, parents in st.levels:
+                reach[nodes] = reach[parents] & opened[parents]
+            visible = reach & self.inside[at]
+            cell_visible = np.logical_or.reduceat(visible, st.cell_starts, axis=0)
+            cells = cell_index[:, None] + b[None, :]
+            seen[cells[cell_visible]] = True
+            sums[s : s + chunk] = np.einsum("kp,kp->p", flat[cells], cell_visible)
+        m = self.margin
+        return seen.reshape(-1, self.width)[m : m + self.shape[0], m : m + self.shape[1]], sums
+
 
 # ------------------------------------------------------------ incremental
 

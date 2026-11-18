@@ -63,8 +63,12 @@ NOTICE = (255, 200, 90)
 # How long a notice (such as why the settings window didn't open) shows.
 NOTICE_SECONDS = 12.0
 PROGRESS = (90, 150, 230)
-# Room for a checker name before its bar.
+# Room for a checker name before its bar, at least: a column is widened to
+# fit its longest name (see SimulationViewer._name_width).
 CHECKER_NAME_W = 220
+# Where a checker's name starts in its column, and the gap after the longest.
+CHECKER_NAME_X = 20
+CHECKER_NAME_GAP = 12
 TOOLTIP_BG = (20, 21, 26)
 TOOLTIP_BORDER = (110, 115, 128)
 TOOLTIP_MAX_W = 360
@@ -133,6 +137,8 @@ class SimulationViewer(arcade.Window):
         self._bar_spots: list[tuple[float, float, float, float, Assumption | Progress]] = []
         self._tooltip: tuple[Simulation, Assumption | Progress, int, str | None] | None = None
         self._tooltip_text: arcade.Text | None = None
+        # Checker name column widths, keyed by the names in the column.
+        self._name_widths: dict[tuple[str, ...], float] = {}
         if settings:
             self.toggle_settings()
 
@@ -610,7 +616,9 @@ class SimulationViewer(arcade.Window):
         # checkers on the left, progress checkers on the right.
         col_w = (self.width - 3 * MARGIN) / 2
         right_x = x + col_w + MARGIN
-        bar_w = max(60.0, min(160.0, col_w - CHECKER_NAME_W - 180))
+        assumption_w = self._name_width(sim.tracker.assumptions)
+        progress_w = self._name_width(sim.tracker.progress_checkers)
+        bar_w = max(60.0, min(160.0, col_w - max(assumption_w, progress_w) - 180))
         self._bar_spots = []
         for agent in sim.agents:
             y -= LINE_H
@@ -640,7 +648,7 @@ class SimulationViewer(arcade.Window):
             if sim.tracker.assumptions:
                 y = top - LINE_H
                 self._label(f"sa-{agent.name}", "Assumption Checkers", x + 8, y, MUTED, 10)
-            bar_x = x + CHECKER_NAME_W
+            bar_x = x + assumption_w
             for a in sim.tracker.assumptions:
                 y -= LINE_H
                 h = history.get(a.name)
@@ -652,7 +660,7 @@ class SimulationViewer(arcade.Window):
                     if h and h.first_broken_tick is not None
                     else ""
                 )
-                self._label(f"a-{agent.name}-{a.name}", a.name, x + 20, y, TEXT, 10)
+                self._label(f"a-{agent.name}-{a.name}", a.name, x + CHECKER_NAME_X, y, TEXT, 10)
                 arcade.draw_lrbt_rectangle_filled(bar_x, bar_x + bar_w, y - 2, y + 10, (60, 63, 72))
                 self._bar_spots.append((bar_x, y - 4, bar_x + bar_w, y + 12, a))
                 fill = min(1.0, max(0.0, value))
@@ -669,12 +677,12 @@ class SimulationViewer(arcade.Window):
             if sim.tracker.progress_checkers:
                 y = top - LINE_H
                 self._label(f"sp-{agent.name}", "Progress Checkers", right_x + 8, y, MUTED, 10)
-            bar_x = right_x + CHECKER_NAME_W
+            bar_x = right_x + progress_w
             for p in sim.tracker.progress_checkers:
                 y -= LINE_H
                 h = history.get(p.name)
                 value = h.latest if h and h.latest is not None else 0.0
-                self._label(f"p-{agent.name}-{p.name}", p.name, right_x + 20, y, TEXT, 10)
+                self._label(f"p-{agent.name}-{p.name}", p.name, right_x + CHECKER_NAME_X, y, TEXT, 10)
                 value_x = bar_x
                 if p.bar is not None:
                     self._draw_range_bar(bar_x, bar_w, y, value, *p.bar)
@@ -704,6 +712,19 @@ class SimulationViewer(arcade.Window):
             zero = at(0.0)
             arcade.draw_line(zero, y + 11, zero, y + 15, TEXT, 1)
             arcade.draw_line(zero, y - 7, zero, y - 3, TEXT, 1)
+
+    def _name_width(self, checkers) -> float:
+        """How far into a column the checkers' bars start: far enough for
+        the longest name (at the size names are drawn), and at least
+        ``CHECKER_NAME_W``. Measured once per set of names."""
+        names = tuple(c.name for c in checkers)
+        width = self._name_widths.get(names)
+        if width is None:
+            longest = max((arcade.Text(n, 0, 0, TEXT, 10).content_width for n in names), default=0.0)
+            width = self._name_widths[names] = max(
+                float(CHECKER_NAME_W), CHECKER_NAME_X + longest + CHECKER_NAME_GAP
+            )
+        return width
 
     def _tracker_lines(self) -> int:
         """Lines per agent for the checkers: the taller of the two columns,

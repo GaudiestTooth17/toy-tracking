@@ -9,6 +9,7 @@ from toy_tracking import (
     HittingTime,
     AgentResult,
     AssumptionSummary,
+    BruteForce,
     Dataset,
     SimulationResult,
     Move,
@@ -42,13 +43,15 @@ from toy_tracking.assumptions import (
     heading_chain,
     step_directions,
     mk_transition_fn_attracted_to_goal,
+    mk_transition_fn_away_from_start,
+    brute_force_plan,
     edge_list,
     expected_hitting_times,
     normalize_edge_weights,
     random_walk,
     walking_distances,
 )
-from toy_tracking.vision import ray_length, stencils
+from toy_tracking.vision import ray_length, stencils, visible_cells
 
 MAPS = Path(__file__).resolve().parent.parent / "maps"
 WHITE, BLACK, GREEN, BLUE = (255, 255, 255), (0, 0, 0), (0, 255, 0), (0, 0, 255)
@@ -1324,7 +1327,9 @@ def test_default_tracker_splits_assumptions_from_progress():
     assert [p.name for p in tracker.progress_checkers] == [
         "exploration",
         "Short Term Closing In", "Mid Term Closing In", "All Time Closing In",
-        "Hitting Time (.4)", "Hitting Time (.3)", "Hitting Time (.2)",
+        "Pulled by Goal Hitting Time (.4)", "Pulled by Goal Hitting Time (.3)", "Pulled by Goal Hitting Time (.2)",
+        "Pushed by Spawn Hitting Time (.4)", "Pushed by Spawn Hitting Time (.3)", "Pushed by Spawn Hitting Time (.2)",
+        "Brute Force",
     ]
     assert {a.name for a in tracker.assumptions} == {
         "planned_path_clear", "has_power_for_plan", "belief_matches_world",
@@ -2342,6 +2347,118 @@ def test_hitting_time_checker_uses_the_agents_power_config():
     agent.power_config = PowerConfig(per_tick=0.0, per_move=2.0, per_turn=0.0)
     assert checker(agent, env) == pytest.approx(1 - 27 / 50)
     assert checker.description == "power used 27.0 of expected 50.0"
+
+
+def test_brute_force_plan_on_a_corridor():
+    # One row of 5 cells, 1 x 1 body at x = 0 facing east, straight beams: one
+    # look east sees the other four cells; the start cell is under the body.
+    env = Environment(np.zeros((1, 5), dtype=np.uint8))
+    plan = brute_force_plan(env, (0, 0), Heading.EAST, VisionConfig(), size=1)
+    assert plan.viewpoints == (((0, 0), (int(Heading.EAST),)),)
+    assert plan.walk.tolist() == [[0, 0]]
+    assert (plan.moves, plan.turns, plan.waits, plan.cells) == (0, 0, 1, 5)
+    assert plan.power() == pytest.approx(0.1)  # one tick of looking
+    with pytest.raises(ValueError, match="doesn't fit"):
+        brute_force_plan(env, (9, 0), Heading.EAST, size=1)
+
+
+def _brute_force_map():
+    """A 24 x 14 map with an L of walls and a wall stub, for brute force."""
+    grid = np.zeros((14, 24), dtype=np.uint8)
+    grid[3:11, 8] = Cell.WALL
+    grid[10, 8:18] = Cell.WALL
+    grid[0:5, 16] = Cell.WALL
+    return Environment(grid)
+
+
+def test_brute_force_plan_sees_everything_along_a_walk():
+    env = _brute_force_map()
+    vision = VisionConfig(fov_degrees=60, max_range=6)
+    size, start, heading = 2, (0, 0), Heading.SOUTH
+    plan = brute_force_plan(env, start, heading, vision, size=size)
+    # Everything any look from a reachable position sees, worked out one
+    # look at a time (every position fits and is reachable on this map).
+    fits = env.free_positions(size)
+    everything = {(x, y) for y in range(2) for x in range(2)}  # under the body
+    for y, x in zip(*np.nonzero(fits)):
+        for d in range(4):
+            everything.update(visible_cells(env.grid, int(x), int(y), d, size, vision))
+    seen = {(x, y) for y in range(2) for x in range(2)}
+    for (x, y), directions in plan.viewpoints:
+        assert fits[y, x]
+        for d in directions:
+            seen.update(visible_cells(env.grid, x, y, d, size, vision))
+    assert seen == everything and plan.cells == len(everything)
+    # The walk starts at the start, moves one cell at a time, and reaches
+    # the viewpoints in the order listed, ending at the last.
+    walk = [tuple(p) for p in plan.walk.tolist()]
+    assert walk[0] == start and walk[-1] == plan.viewpoints[-1][0]
+    assert all(abs(a[0] - b[0]) + abs(a[1] - b[1]) == 1 for a, b in zip(walk, walk[1:]))
+    firsts = sorted(walk.index(p) for p, _ in plan.viewpoints)
+    assert [walk[k] for k in firsts] == [p for p, _ in plan.viewpoints]
+    # Its cost: moves, turns to face each step (from the start heading), and
+    # a tick per look beyond the first at each viewpoint (all of them at the start).
+    assert plan.moves == len(walk) - 1
+    headings = [int(heading)] + [
+        {(0, -1): 0, (1, 0): 1, (0, 1): 2, (-1, 0): 3}[(b[0] - a[0], b[1] - a[1])] for a, b in zip(walk, walk[1:])
+    ]
+    assert plan.turns == sum([0, 1, 2, 1][(b - a) % 4] for a, b in zip(headings, headings[1:]))
+    assert plan.waits == sum(len(ds) - (p != start) for p, ds in plan.viewpoints)
+    power = PowerConfig(per_tick=0.25, per_move=2.0, per_turn=0.5)
+    assert plan.power(power) == pytest.approx(
+        plan.moves * 2.25 + plan.turns * 0.75 + plan.waits * 0.25
+    )
+
+
+def test_brute_force_checker():
+    env = make_env(width=20, height=10, spawn=(1, 3), goal=(15, 3))
+    agent = Simulation(env).agents[0]
+    agent.vision = VisionConfig(fov_degrees=30, max_range=8)
+    agent.power_config = MOVES_ONLY
+    checker = BruteForce()
+    assert checker(agent, env) == 1.0  # nothing used yet
+    plan = checker.plan((1, 3), agent.pose.heading, agent.vision)
+    assert plan is checker.plan((1, 3), agent.pose.heading, agent.vision)  # kept
+    expected = plan.power(MOVES_ONLY)
+    assert expected == plan.moves > 0
+    agent.stats.power_used += expected / 4
+    assert checker(agent, env) == pytest.approx(0.75)
+    assert checker.description == f"power used {expected / 4:.1f} of brute force {expected:.1f}"
+    agent.stats.power_used += expected
+    assert checker(agent, env) == pytest.approx(-0.25)
+    agent.stats.power_used += 10 * expected
+    assert checker(agent, env) == -1.0  # never below -1
+    # A wider view is a different (cheaper or equal) plan for the same start.
+    agent.vision = VisionConfig(fov_degrees=90, max_range=20)
+    checker(agent, env)
+    assert len(checker.plans) == 2
+    assert checker.plan((1, 3), agent.pose.heading, agent.vision).power(MOVES_ONLY) <= expected
+    checker.reset()
+    assert checker(agent, env) == 1.0  # starts again
+
+
+def test_brute_force_in_a_run():
+    tracker = AlignmentTracker()
+    tracker.add_progress("brute", BruteForce())
+    config = ScenarioConfig(MAPS / "turns.bmp", max_ticks=30, vision=VisionConfig(30, 30))
+    result = build_simulation(config, tracker=tracker).run()
+    assert 0.0 < result.progress["agent"]["brute"].final < 1.0
+
+
+def test_away_from_start_transition_fn():
+    # 12 x 4 corridor, body x positions 0..8; the start is x = 0.
+    env = make_env(width=12, height=4, spawn=(0, 0), goal=(8, 0))
+    away = _hitting_on(env, mk_transition_fn_away_from_start(1, 0.25))
+    assert away.transition_fn.__name__ == "away_from_start_1_0.25"
+    P = away.chain((0, 0)).transitions
+    s = [away.state((x, 0)) for x in range(9)]
+    assert P[s[3], s[4]] == pytest.approx(0.8) and P[s[3], s[2]] == pytest.approx(0.2)
+    assert P[s[0], s[1]] == pytest.approx(1.0)  # only one way to go
+    # From a later start the push is the other way round near it.
+    P5 = away.chain((5, 0)).transitions
+    assert P5[s[3], s[2]] == pytest.approx(0.8)
+    # The goal is the far end, so pushing away from the start gets there sooner.
+    assert away.hitting_time((0, 0)) < _hitting_on(env, random_walk).hitting_time((0, 0))
 
 
 def test_hitting_time_gets_its_map_on_the_first_call():

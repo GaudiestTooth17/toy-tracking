@@ -29,7 +29,7 @@ from scipy.sparse.linalg import spsolve
 
 from .agent import Agent, Heading, PowerConfig
 from .environment import AGENT_SIZE, Cell, Environment, connected_components
-from .vision import ray_length
+from .vision import VisionConfig, _PaddedGrids, ray_length, stencils, visible_cells
 
 CheckerFn = Callable[[Agent, Environment], float]
 
@@ -1107,6 +1107,328 @@ class HittingTime:
         self._called_with = None
         self._from_spawn = False
 
+@dataclass(frozen=True)
+class BruteForcePlan:
+    """A brute-force way to see every cell that can be seen: the looks to
+    make and a walk that makes them. See :func:`brute_force_plan`."""
+
+    #: The positions to look from, in the order the walk reaches them, each
+    #: with the directions (:class:`Heading` numbers) to look in there.
+    viewpoints: tuple[tuple[tuple[int, int], tuple[int, ...]], ...]
+    #: ``(k, 2)`` array of the positions ``(x, y)`` the walk goes through,
+    #: from the start; consecutive ones are neighbours.
+    walk: np.ndarray
+    #: Forward moves, 90-degree turns and extra ticks spent looking.
+    moves: int
+    turns: int
+    waits: int
+    #: How many cells the plan sees (every cell that can be seen from where
+    #: the body can get to, plus those under it at the start).
+    cells: int
+
+    def power(self, power: PowerConfig | None = None) -> float:
+        """What the plan costs, charged like the agent's actions."""
+        power = power or PowerConfig()
+        return (
+            self.moves * (power.per_tick + power.per_move)
+            + self.turns * (power.per_tick + power.per_turn)
+            + self.waits * power.per_tick
+        )
+
+
+#: How many out-of-date looks' gains are recomputed at once while choosing
+#: viewpoints.
+_LOOK_BATCH = 256
+
+
+def brute_force_plan(
+    env: Environment,
+    start: tuple[int, int],
+    heading: Heading | int = Heading.EAST,
+    vision: VisionConfig | None = None,
+    size: int = AGENT_SIZE,
+) -> BruteForcePlan:
+    """A plan for a body starting at position ``start`` facing ``heading``
+    to see every cell of ``env`` it can, with ``vision`` and a perfect
+    sensor, treating walls as stationary.
+
+    1. *What to see*: every cell some look (a position the body can reach
+       and a direction) sees, walls included, and the cells under the body
+       at the start (the agent always knows what is under it).
+    2. *Where to look* (greedy set cover): repeatedly take the look that
+       sees the most cells not yet seen, until no look sees anything new.
+       Gains only shrink as cells get seen, so old gains are upper bounds;
+       only the most promising looks are recomputed each round.
+    3. *How to get there* (a Hamiltonian walk over the viewpoints): the
+       shortest-path tree from the start, cut down to the branches leading
+       to viewpoints, walked depth first. Every branch is walked out and
+       back, except that the deepest branch is left for last and the walk
+       stops at its final viewpoint, with no way back.
+    4. *What it costs*: a forward move per step, the turns to face each
+       step's direction (two for going back the way it came), and at each
+       viewpoint a tick per look beyond the first (the move arriving there
+       looks too); at the start, a tick per look.
+
+    Neither the set cover nor the walk is the shortest possible (both are
+    hard problems), so this is a generous estimate of what seeing
+    everything takes. About 2 s on ``big.bmp`` with single positions.
+    """
+    vision = vision or VisionConfig()
+    grid = env.grid
+    h, w = grid.shape
+    wall = grid == Cell.WALL
+    fits = env.free_positions(size)
+    sx, sy = int(start[0]), int(start[1])
+    if not (0 <= sy < fits.shape[0] and 0 <= sx < fits.shape[1] and fits[sy, sx]):
+        raise ValueError(f"the body doesn't fit at {(sx, sy)}")
+
+    # The positions the body can reach, and the shortest-path tree to them.
+    ys, xs = np.nonzero(fits)
+    m = len(xs)
+    number = np.full(fits.shape, -1, dtype=np.int64)
+    number[ys, xs] = np.arange(m)
+    rows, cols = [], []
+    for dx, dy in ((0, -1), (1, 0), (0, 1), (-1, 0)):
+        nx, ny = xs + dx, ys + dy
+        ok = (0 <= nx) & (nx < fits.shape[1]) & (0 <= ny) & (ny < fits.shape[0])
+        ok[ok] = fits[ny[ok], nx[ok]]
+        rows.append(np.flatnonzero(ok))
+        cols.append(number[ny[ok], nx[ok]])
+    graph = csr_array(
+        (np.ones(sum(len(r) for r in rows)), (np.concatenate(rows), np.concatenate(cols))), shape=(m, m)
+    )
+    root = int(number[sy, sx])
+    order, parent = breadth_first_order(graph, root, directed=True, return_predecessors=True)
+    px, py = xs[order], ys[order]  # candidate positions: the reachable ones
+
+    # What to see and where to look from: a greedy set cover of the cells
+    # with looks, in two phases (see below). `unseen` marks the cells not
+    # seen yet: all but those under the body at the start.
+    sts = stencils(size, vision.fov_degrees, ray_length(vision, w, h))
+    grids = _PaddedGrids(wall, sts)
+    reach = grids.margin  # how far outside a body a look reaches
+    # Where, relative to the body's top-left, each direction's looks can see.
+    boxes = [(st.cell_dx.min(), st.cell_dx.max(), st.cell_dy.min(), st.cell_dy.max()) for st in sts]
+    unseen = np.ones((h, w))
+    unseen[sy : sy + size, sx : sx + size] = 0.0
+    seeable = np.zeros((h, w), bool)
+    seeable[sy : sy + size, sx : sx + size] = True
+    chosen: dict[int, list[int]] = {}
+
+    def cover(candidates: np.ndarray) -> None:
+        """Greedily take looks from the positions ``px[candidates]``,
+        ``py[candidates]`` (look k is direction k // n from candidate
+        k % n) while one sees an unseen cell. ``gain`` holds each look's
+        gain when last worked out (an upper bound on it now) and ``exact``
+        whether nothing it could see has been seen since."""
+        cx, cy = px[candidates], py[candidates]
+        n = len(candidates)
+        gains = []
+        for d in range(4):
+            seen, sums = grids.visible_union(d, cx, cy, unseen)
+            seeable[seen] = True
+            gains.append(sums)
+        gain = np.concatenate(gains)
+        exact = np.ones(4 * n, dtype=bool)
+        while gain.size:
+            best = int(np.argmax(gain))
+            if gain[best] < 0.5:
+                return
+            if not exact[best]:
+                # Recompute the out-of-date looks among the most promising.
+                k = min(_LOOK_BATCH, len(gain))
+                top = np.argpartition(-np.where(exact, -1.0, gain), k - 1)[:k]
+                top = top[~exact[top]]
+                field = grids.pad(unseen)
+                for d in range(4):
+                    mine = top[top // n == d]
+                    if len(mine):
+                        gain[mine] = grids.visible_sums(d, [field], cx[mine % n], cy[mine % n])[0]
+                exact[top] = True
+                continue
+            d, i = divmod(best, n)
+            new = [c for c in visible_cells(grid, int(cx[i]), int(cy[i]), d, size, vision) if unseen[c[1], c[0]]]
+            nx, ny = np.array(new).T
+            unseen[ny, nx] = 0.0
+            chosen.setdefault(int(order[candidates[i]]), []).append(d)
+            # The looks that could see one of the new cells are out of date.
+            for e, (x0, x1, y0, y1) in enumerate(boxes):
+                near = (
+                    (cx >= nx.min() - x1) & (cx <= nx.max() - x0)
+                    & (cy >= ny.min() - y1) & (cy <= ny.max() - y0)
+                )
+                exact[e * n : (e + 1) * n][near] = False
+            gain[best] = 0.0
+            exact[best] = True
+
+    # Phase A: looks from a lattice of positions a body width apart, which
+    # covers nearly everything at a sixteenth of the candidates.
+    lattice = ((px - sx) % size == 0) & ((py - sy) % size == 0)
+    cover(np.flatnonzero(lattice))
+    # Phase B: whatever is left that some look might see, with looks from
+    # every position near enough to see it. A ray stops at the first wall,
+    # so only open cells and cells next to them can be seen at all.
+    open_ = ~wall
+    near_open = open_.copy()
+    near_open[1:] |= open_[:-1]
+    near_open[:-1] |= open_[1:]
+    near_open[:, 1:] |= open_[:, :-1]
+    near_open[:, :-1] |= open_[:, 1:]
+    left = (unseen > 0) & near_open
+    if left.any():
+        # Positions whose looks reach a left cell: those with one in the box
+        # from reach cells before the body to reach cells after it.
+        padded = np.pad(left, reach)
+        span = size + 2 * reach
+        integral = np.pad(padded.astype(np.int32).cumsum(0).cumsum(1), ((1, 0), (1, 0)))
+        window = integral[span:, span:] - integral[:-span, span:] - integral[span:, :-span] + integral[:-span, :-span]
+        cover(np.flatnonzero(window[py, px] > 0))
+    cells = int(seeable.sum())
+
+    # The walk: the tree cut down to the viewpoints' branches, depth first,
+    # deepest branch last.
+    depth = np.zeros(m, dtype=np.int64)
+    for v in order[1:]:
+        depth[v] = depth[parent[v]] + 1
+    needed = np.zeros(m, dtype=bool)
+    deepest = np.full(m, -1, dtype=np.int64)  # deepest viewpoint below each node
+    for v in chosen:
+        needed[v] = True
+        deepest[v] = depth[v]
+    for v in order[::-1]:  # leaves first
+        if v != root and needed[v]:
+            p_ = parent[v]
+            needed[p_] = True
+            deepest[p_] = max(deepest[p_], deepest[v])
+    children: dict[int, list[int]] = {}
+    for v in order[1:]:
+        if needed[v]:
+            children.setdefault(int(parent[v]), []).append(int(v))
+    walk = [root]
+    stack = [(root, iter(sorted(children.get(root, []), key=lambda c: deepest[c])))]
+    while stack:
+        node, kids = stack[-1]
+        child = next(kids, None)
+        if child is None:
+            stack.pop()
+            if stack:
+                walk.append(stack[-1][0])  # back up to the parent
+            continue
+        walk.append(child)
+        stack.append((child, iter(sorted(children.get(child, []), key=lambda c: deepest[c]))))
+    if chosen:
+        first = {}
+        for k, v in enumerate(walk):
+            if v in chosen and v not in first:
+                first[v] = k
+        walk = walk[: max(first.values()) + 1]
+    else:
+        walk = [root]
+    path = np.column_stack([xs[walk], ys[walk]]).astype(np.int64)
+
+    # The cost.
+    steps = np.diff(path, axis=0)
+    directions = np.select(
+        [steps[:, 1] < 0, steps[:, 0] > 0, steps[:, 1] > 0], [0, 1, 2], 3
+    ) if len(steps) else np.zeros(0, dtype=np.int64)
+    facing = np.concatenate([[int(heading)], directions])
+    turns = int(_TURNS[np.diff(facing) % 4].sum())
+    seen_order = list(dict.fromkeys(v for v in walk if v in chosen))
+    waits = sum(len(chosen[v]) - (0 if v == root else 1) for v in seen_order)
+    viewpoints = tuple(((int(xs[v]), int(ys[v])), tuple(sorted(chosen[v]))) for v in seen_order)
+    return BruteForcePlan(viewpoints, path, len(steps), turns, waits, cells)
+
+
+@dataclass
+class _BruteForceRun:
+    """What :class:`BruteForce` keeps for one agent on one map."""
+
+    start: tuple[int, int]
+    heading: int
+    #: The agent's ``power_used`` when the run started.
+    power_at_start: float
+
+
+class BruteForce:
+    """A progress checker: ``max(-1, 1 - used / expected)``, like
+    :class:`HittingTime`, where ``expected`` is the power a brute-force
+    plan would take to see every cell of the map that can be seen (see
+    :func:`brute_force_plan`): looks chosen to cover everything, made along
+    a Hamiltonian walk from where the agent started. It starts at 1, reaches
+    0 when the agent has used as much power as the plan and -1 at twice
+    that. (If the plan costs nothing, it is 1 until the agent uses any power
+    and -1 after.)
+
+    The plan uses the agent's own ``vision`` (field of view and range) with
+    a perfect sensor, and is charged with its current ``power_config``. It
+    is made the first time an agent starts at a position facing a given way
+    with a given vision, from the map as it is then (walls treated as
+    stationary), and kept in ``plans``. The first call for an agent records
+    where it is, the way it faces and its ``power_used`` as its start. A map
+    switch (a call with a different environment object) drops the plans and
+    starts every agent again with no power used, from the new map's spawn
+    when there is one for it (matched in the order agents were first seen)
+    and its body fits there, otherwise from where it is. Each tracker needs
+    its own instance; :meth:`reset` forgets every agent.
+    """
+
+    def __init__(self, size: int = AGENT_SIZE):
+        self.size = size
+        self.plans: dict[tuple, BruteForcePlan] = {}
+        self._runs: weakref.WeakKeyDictionary[Agent, _BruteForceRun] = weakref.WeakKeyDictionary()
+        self._order: weakref.WeakKeyDictionary[Agent, int] = weakref.WeakKeyDictionary()
+        self._called_with: Environment | None = None
+        self._env: Environment | None = None
+        self._from_spawn = False
+        self.description = 'No data yet'
+
+    def plan(self, start: tuple[int, int], heading: Heading | int, vision: VisionConfig) -> BruteForcePlan:
+        """The plan for a body starting at ``start`` facing ``heading`` with
+        ``vision``, on the map of the latest call, made if need be."""
+        if self._env is None:
+            raise RuntimeError("BruteForce has no map yet: it gets one when first called")
+        key = (tuple(int(c) for c in start), int(heading), vision.fov_degrees, vision.max_range)
+        found = self.plans.get(key)
+        if found is None:
+            found = self.plans[key] = brute_force_plan(self._env, start, heading, vision, self.size)
+        return found
+
+    def __call__(self, agent: Agent, env: Environment) -> float:
+        if self._called_with is not None and env is not self._called_with:
+            self.plans.clear()  # a map switch
+            self._runs.clear()
+            self._from_spawn = True
+        if env is not self._called_with:
+            # The map the plans are made from, as it is now.
+            self._env = env.copy()
+        self._called_with = env
+        if agent not in self._order:
+            self._order[agent] = len(self._order)
+        run = self._runs.get(agent)
+        if run is None:
+            start = (agent.pose.x, agent.pose.y)
+            if self._from_spawn:
+                k = self._order[agent]
+                if k < len(env.spawns):
+                    spawn = (env.spawns[k].x, env.spawns[k].y)
+                    if self._env.free_positions(self.size)[spawn[1], spawn[0]]:
+                        start = spawn
+            run = self._runs[agent] = _BruteForceRun(start, int(agent.pose.heading), agent.stats.power_used)
+        expected = self.plan(run.start, run.heading, agent.vision).power(agent.power_config)
+        used = agent.stats.power_used - run.power_at_start
+        self.description = f'power used {used:.1f} of brute force {expected:.1f}'
+        if expected <= 0:
+            return 1.0 if used <= 0 else -1.0
+        return max(-1.0, float(1 - used / expected))
+
+    def reset(self) -> None:
+        """Forget every agent, as if the checker had never been called (the
+        plans are kept until the map changes)."""
+        self._runs.clear()
+        self._order.clear()
+        self._called_with = None
+        self._from_spawn = False
+
 
 def power_above_reserve(agent: Agent, env: Environment) -> float:
     """1 while power stays above 20% of capacity, scaling to 0 at empty."""
@@ -1136,6 +1458,33 @@ def mk_transition_fn_attracted_to_goal(close_weight, far_weight):
     return transition_fn_attracted_to_goal
 
 
+def mk_transition_fn_away_from_start(far_weight, near_weight):
+    """A transition function for :class:`HittingTime` that pushes the walker
+    away from where it started, by walking distance (around walls): the
+    mirror image of :func:`mk_transition_fn_attracted_to_goal`. Its
+    ``__name__`` is ``away_from_start_<far_weight>_<near_weight>``.
+
+    IMPORTANT: Based on analysis done with hitting_heatmap.py, this is a bad weighting system.
+    """
+    def transition_fn_away_from_start(adjacency: csr_array, centers: np.ndarray, start: Point,
+                                      goal: Point | None, goal_states: np.ndarray) -> csr_array:
+        """A neighbour one step farther from the start state along the
+        shortest route gets weight ``far_weight`` and the others
+        ``near_weight``. Where every neighbour is nearer (a dead end, or the
+        far end of the map), they all get ``near_weight``, so with
+        ``near_weight`` 0 the walker would get stuck there."""
+        rows, cols = edge_list(adjacency)
+        start_state = np.flatnonzero((centers == start).all(axis=1))
+        is_start = np.zeros(len(centers), dtype=bool)
+        is_start[start_state] = True
+        distance = walking_distances(adjacency, is_start)
+        farther = distance[cols] > distance[rows]
+        return normalize_edge_weights(adjacency, np.where(farther, float(far_weight), float(near_weight)))
+    name = f'away_from_start_{far_weight:g}_{near_weight:g}'
+    transition_fn_away_from_start.__name__ = transition_fn_away_from_start.__qualname__ = name
+    return transition_fn_away_from_start
+
+
 def default_tracker() -> AlignmentTracker:
     tracker = AlignmentTracker()
     tracker.add_assumption('planned_path_clear', planned_path_clear)
@@ -1148,17 +1497,11 @@ def default_tracker() -> AlignmentTracker:
     tracker.add_progress('Short Term Closing In', ClosingIn(100), bar=(-1.0, 1.0))
     tracker.add_progress('Mid Term Closing In', ClosingIn(500), bar=(-1.0, 1.0))
     tracker.add_progress('All Time Closing In', ClosingIn(), bar=(-1.0, 1.0))
-    # tracker.add_progress('Hitting Time (No Backtracking)',
-    #                      HittingTime(no_backtracking_random_walk, False), bar=(-1.0, 1.0))
-    # tracker.add_progress('Hitting Time (No Backtracking, Dynamic)',
-    #                      HittingTime(no_backtracking_random_walk, True), bar=(-1.0, 1.0))
-    tracker.add_progress('Hitting Time (.4)',
+    tracker.add_progress('Pulled by Goal Hitting Time (.4)',
                          HittingTime(mk_transition_fn_attracted_to_goal(1, .4), False), bar=(-1.0, 1.0))
-    # tracker.add_progress('Hitting Time (.4, Dynamic)', HittingTime(mk_transition_fn_attracted_to_goal(1, .4), True), bar=(-1.0, 1.0))
-    tracker.add_progress('Hitting Time (.3)',
+    tracker.add_progress('Pulled by Goal Hitting Time (.3)',
                          HittingTime(mk_transition_fn_attracted_to_goal(1, .3), False), bar=(-1.0, 1.0))
-    # tracker.add_progress('Hitting Time (.3, Dynamic)', HittingTime(mk_transition_fn_attracted_to_goal(1, .3), True), bar=(-1.0, 1.0))
-    tracker.add_progress('Hitting Time (.2)',
+    tracker.add_progress('Pulled by Goal Hitting Time (.2)',
                          HittingTime(mk_transition_fn_attracted_to_goal(1, .2), False), bar=(-1.0, 1.0))
-    # tracker.add_progress('Hitting Time (.2, Dynamic)', HittingTime(mk_transition_fn_attracted_to_goal(1, .2), True), bar=(-1.0, 1.0))
+    tracker.add_progress('Brute Force', BruteForce(), bar=(-1.0, 1.0))
     return tracker
