@@ -71,13 +71,6 @@ python view.py --stale-time 1000 --fov 30 --view-distance 30 --sensor-malf-prob 
 ## Other
 python view.py --capacity 5000 --stale-time 500 --fov 30 --view-distance 30 --sensor-malf-prob .003 --goal-speed .1 --moving-walls 1 --wall-speed .1 --map maps/one_wall.bmp
 
-# TODO
-Add another agent with minimal communication
-Add sensor localization noise
-Think about how classification of the black box is different than just determining if a cell if occupied
-Just keep the goal stationary
-Implement theorem 1.3.2 from Markov Chains for a progress checker (time elapsed/time for random walk to find goal)
-
 # Performance
 ## HittingTime: building and solving the chain (big.bmp, random_walk, 33,290 states, 2026-11-16)
 Profiled one chain build from the spawn (1, 1). Expected hitting time from there is about 1.1 million ticks.
@@ -92,3 +85,11 @@ Profiled one chain build from the spawn (1, 1). Expected hitting time from there
 - The reachability safeguard is still needed on the starting maps. big.bmp has one location where the body fits but which is walled off from the goal. Without the searches, spsolve reports the matrix as exactly singular and returns NaN everywhere. A transition_fn that gives some neighbours probability 0 (one-way moves) can create more such locations.
 - If chain building ever needs to be faster, the place to work on is the Python loop (e.g. a vectorised transition_fn), not the solver.
 - Follow-up (2026-11-16): moved the checks and matrix assembly out of the per-state loop (bulk numpy checks, edge list precomputed in the constructor). Building P went from 206 ms to 14 ms with an identical matrix; a full chain is now about 136 ms, most of it the spsolve.
+
+# TODO
+- Add another agent with minimal communication
+- Add sensor localization noise
+- Think about how classification of the black box is different than just determining if a cell if occupied
+- Just keep the goal stationary
+- Implement theorem 1.3.2 from Markov Chains for a progress checker (time elapsed/time for random walk to find goal)
+- I think that a progress checker inspired by prequential coding (see 3B1B Compression is Intelligence part 3) that constantly gets better at predicting the agent's actions would be interesting to work on
