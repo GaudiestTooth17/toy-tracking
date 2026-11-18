@@ -1094,9 +1094,6 @@ class HittingTime:
             expected = energies[run.start_heading, run.start_state]
         used = agent.stats.power_used - run.power_at_start
         self.description = f'power used {used:.1f} of expected {expected:.1f}'
-        # Within the walker's budget (always, if it is infinite) the value is
-        # 1; past it, it falls below 0. A budget of 0 means the agent is on
-        # the goal (the tick it gets there), which is success, not -inf.
         # if used <= expected or expected <= 0:
         #     return 1.0
         return max(-1, float(1 - used / expected))
