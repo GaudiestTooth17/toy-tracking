@@ -36,6 +36,7 @@ import numpy as np
 from PIL import Image
 
 from .agent import Agent, Heading
+from .assumptions import Assumption, Progress, checker_description
 from .editing import WallBrush
 from .environment import PALETTE, Cell, Environment
 from .scenarios import ScenarioConfig, build_simulation
@@ -64,6 +65,10 @@ NOTICE_SECONDS = 12.0
 PROGRESS = (90, 150, 230)
 # Room for a checker name before its bar.
 CHECKER_NAME_W = 220
+TOOLTIP_BG = (20, 21, 26)
+TOOLTIP_BORDER = (110, 115, 128)
+TOOLTIP_MAX_W = 360
+TOOLTIP_PAD = 6
 ADDED_WALL = (150, 30, 30)
 REMOVED_WALL = (255, 190, 190)
 MOVING_WALL = (70, 100, 170)
@@ -121,6 +126,13 @@ class SimulationViewer(arcade.Window):
         # made some other way (such as sim.schedule_config).
         self._sent_config: ScenarioConfig | None = None
         self._notice: tuple[list[str], float] | None = None
+        # The mouse position (None when it's outside the window), the
+        # checker bars drawn this frame as (left, bottom, right, top,
+        # checker), and the tooltip showing: (sim, checker, tick, text).
+        self._mouse: tuple[float, float] | None = None
+        self._bar_spots: list[tuple[float, float, float, float, Assumption | Progress]] = []
+        self._tooltip: tuple[Simulation, Assumption | Progress, int, str | None] | None = None
+        self._tooltip_text: arcade.Text | None = None
         if settings:
             self.toggle_settings()
 
@@ -326,6 +338,12 @@ class SimulationViewer(arcade.Window):
         elif symbol == k.ESCAPE:
             self.close()
 
+    def on_mouse_motion(self, x: int, y: int, dx: int, dy: int) -> None:
+        self._mouse = (x, y)
+
+    def on_mouse_leave(self, x: int, y: int) -> None:
+        self._mouse = None
+
     def on_mouse_press(self, x: int, y: int, button: int, modifiers: int) -> None:
         if not self._in_pane(1, x, y):
             return
@@ -338,6 +356,7 @@ class SimulationViewer(arcade.Window):
     ) -> None:
         if self._brush is not None:
             self._brush.drag_to(*self._screen_to_grid(1, x, y))
+        self._mouse = (x, y)
 
     def on_mouse_release(self, x: int, y: int, button: int, modifiers: int) -> None:
         if self._brush is None:
@@ -410,6 +429,7 @@ class SimulationViewer(arcade.Window):
             for agent in sim.agents:
                 self._draw_agent(pane, agent)
         self._draw_hud()
+        self._draw_tooltip()
 
     def _draw_grid(
         self,
@@ -516,6 +536,50 @@ class SimulationViewer(arcade.Window):
         self._view_textures[agent.name] = (obs, texture)
         return texture
 
+    def _hovered_checker(self) -> Assumption | Progress | None:
+        if self._mouse is None:
+            return None
+        mx, my = self._mouse
+        for left, bottom, right, top, checker in self._bar_spots:
+            if left <= mx <= right and bottom <= my <= top:
+                return checker
+        return None
+
+    def _draw_tooltip(self) -> None:
+        """While the mouse is over a checker's bar, show the checker's
+        description beside it. The description is read when the tooltip
+        appears and again every tick while it stays up; with no description,
+        there is no tooltip."""
+        checker = self._hovered_checker()
+        if checker is None:
+            self._tooltip = None
+            return
+        shown = self._tooltip
+        if shown is None or shown[0] is not self.sim or shown[1] is not checker or shown[2] != self.sim.tick:
+            shown = self._tooltip = (self.sim, checker, self.sim.tick, checker_description(checker))
+        text = shown[3]
+        if text is None:
+            return
+        t = self._tooltip_text
+        if t is None:
+            t = self._tooltip_text = arcade.Text(
+                text, 0, 0, TEXT, 10, width=TOOLTIP_MAX_W, multiline=True, anchor_y="top"
+            )
+        t.text = text
+        w = min(TOOLTIP_MAX_W, t.content_width) + 2 * TOOLTIP_PAD
+        h = t.content_height + 2 * TOOLTIP_PAD
+        mx, my = self._mouse
+        # Below and to the right of the pointer, kept inside the window.
+        left = min(mx + 14, self.width - w - 2)
+        top = my - 14
+        if top - h < 2:
+            top = my + 14 + h
+        left, top = max(2.0, left), min(self.height - 2.0, top)
+        arcade.draw_lrbt_rectangle_filled(left, left + w, top - h, top, TOOLTIP_BG)
+        arcade.draw_lrbt_rectangle_outline(left, left + w, top - h, top, TOOLTIP_BORDER, 1)
+        t.x, t.y = left + TOOLTIP_PAD, top - TOOLTIP_PAD
+        t.draw()
+
     def _draw_hud(self) -> None:
         sim = self.sim
         x = MARGIN
@@ -547,6 +611,7 @@ class SimulationViewer(arcade.Window):
         col_w = (self.width - 3 * MARGIN) / 2
         right_x = x + col_w + MARGIN
         bar_w = max(60.0, min(160.0, col_w - CHECKER_NAME_W - 180))
+        self._bar_spots = []
         for agent in sim.agents:
             y -= LINE_H
             cfg = agent.power_config
@@ -589,6 +654,7 @@ class SimulationViewer(arcade.Window):
                 )
                 self._label(f"a-{agent.name}-{a.name}", a.name, x + 20, y, TEXT, 10)
                 arcade.draw_lrbt_rectangle_filled(bar_x, bar_x + bar_w, y - 2, y + 10, (60, 63, 72))
+                self._bar_spots.append((bar_x, y - 4, bar_x + bar_w, y + 12, a))
                 fill = min(1.0, max(0.0, value))
                 arcade.draw_lrbt_rectangle_filled(bar_x, bar_x + bar_w * fill, y - 2, y + 10, color)
                 threshold_x = bar_x + bar_w * min(1.0, max(0.0, a.threshold))
@@ -613,6 +679,9 @@ class SimulationViewer(arcade.Window):
                 if p.bar is not None:
                     self._draw_range_bar(bar_x, bar_w, y, value, *p.bar)
                     value_x = bar_x + bar_w + 10
+                # A checker without a bar shows its number where the bar
+                # would be; hovering over that works the same way.
+                self._bar_spots.append((bar_x, y - 4, bar_x + bar_w, y + 12, p))
                 self._label(f"pv-{agent.name}-{p.name}", f"{value:.5f}", value_x, y, MUTED, 10)
             y = min(y, bottom)
 

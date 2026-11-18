@@ -6,6 +6,7 @@ import pytest
 from PIL import Image
 
 from toy_tracking import (
+    HittingTime,
     AgentResult,
     AssumptionSummary,
     Dataset,
@@ -35,6 +36,18 @@ from toy_tracking import (
     VisionConfig,
 )
 from toy_tracking.agent import _l1_distance_transform
+from scipy.sparse import csr_array
+
+from toy_tracking.assumptions import (
+    heading_chain,
+    step_directions,
+    mk_transition_fn_attracted_to_goal,
+    edge_list,
+    expected_hitting_times,
+    normalize_edge_weights,
+    random_walk,
+    walking_distances,
+)
 from toy_tracking.vision import ray_length, stencils
 
 MAPS = Path(__file__).resolve().parent.parent / "maps"
@@ -1274,8 +1287,13 @@ def test_exploration_is_fast_enough_compares_the_estimate_with_power_left():
 
 
 def test_exploration_is_fast_enough_breaks_when_power_runs_short():
+    from toy_tracking.assumptions import exploration_is_fast_enough
+
+    # No longer in the default tracker, so it gets one of its own.
+    tracker = AlignmentTracker()
+    tracker.add_progress("exploration_is_fast_enough", exploration_is_fast_enough)
     config = ScenarioConfig(MAPS / "big.bmp", power=PowerConfig(capacity=150), max_ticks=400)
-    result = build_simulation(config, np.random.default_rng(0)).run()
+    result = build_simulation(config, np.random.default_rng(0), tracker=tracker).run()
     stats = result.progress["agent"]["exploration_is_fast_enough"]
     assert stats.min == 0.0
 
@@ -1304,8 +1322,9 @@ def test_exploration_rises_during_a_run():
 def test_default_tracker_splits_assumptions_from_progress():
     tracker = default_tracker()
     assert [p.name for p in tracker.progress_checkers] == [
-        "exploration", "exploration_is_fast_enough",
+        "exploration",
         "Short Term Closing In", "Mid Term Closing In", "All Time Closing In",
+        "Hitting Time (.4)", "Hitting Time (.3)", "Hitting Time (.2)",
     ]
     assert {a.name for a in tracker.assumptions} == {
         "planned_path_clear", "has_power_for_plan", "belief_matches_world",
@@ -1335,59 +1354,60 @@ def test_progress_checkers_are_never_broken():
 
 
 def _closing_in(distances, n_latest=None):
-    """The Closing In value worked out independently: the signs of the
-    changes in distance over the latest ``n_latest`` distances (or all of
-    them), summed and divided by how many distances that is."""
+    """The Closing In value worked out independently: +1 for each step
+    closer and -1 for each step further over the latest ``n_latest``
+    distances (or all of them), summed and divided by how many distances
+    that is."""
     window = distances if n_latest is None else distances[-n_latest:]
-    return np.sign(np.diff(window)).sum() / len(window)
+    return -np.sign(np.diff(window)).sum() / len(window)
 
 
 def test_closing_in_counts_steps_closer_and_further():
-    from toy_tracking.assumptions import GoalDistanceChange
+    from toy_tracking.assumptions import ClosingIn
 
     env = make_env(width=30, height=10, spawn=(1, 3), goal=(20, 3))  # 4x4 goal
     agent = Simulation(env).agents[0]
-    checker = GoalDistanceChange()
+    checker = ClosingIn()
     assert checker(agent, env) == 0.0  # one distance: no changes yet
     assert checker.distances[agent] == [19.0]  # centres at (3, 5) and (22, 5)
     agent.pose = Pose(5, 6, agent.pose.heading)  # closer: 1 step closer / 2 distances
-    assert checker(agent, env) == pytest.approx(-1 / 2)
+    assert checker(agent, env) == pytest.approx(1 / 2)
     agent.pose = Pose(1, 3, agent.pose.heading)  # back to the start: closer, then further
     assert checker(agent, env) == pytest.approx(0.0)
     assert checker.distances[agent] == pytest.approx([19.0, np.hypot(15, 3), 19.0])
     assert checker(agent, env) == pytest.approx(0.0)  # standing still adds a 0
     agent.pose = Pose(9, 3, agent.pose.heading)
-    assert checker(agent, env) == pytest.approx(-1 / 5)  # -1 + 1 + 0 - 1 over 5 distances
+    assert checker(agent, env) == pytest.approx(1 / 5)  # 1 - 1 + 0 + 1 over 5 distances
     for x in (10, 11, 12):  # three more steps closer
         agent.pose = Pose(x, 3, agent.pose.heading)
         checker(agent, env)
     value = checker(agent, env)  # standing still once more
-    assert value == pytest.approx(-4 / 9)  # -1 + 1 + 0 - 1 - 1 - 1 - 1 + 0 over 9 distances
+    assert value == pytest.approx(4 / 9)  # 1 - 1 + 0 + 1 + 1 + 1 + 1 + 0 over 9 distances
     assert value == pytest.approx(_closing_in(checker.distances[agent]))
 
     env.clear(20, 3, 4, 4)  # no goal: nothing recorded, the value stands
-    assert checker(agent, env) == pytest.approx(-4 / 9)
+    assert checker(agent, env) == pytest.approx(4 / 9)
     assert len(checker.distances[agent]) == 9
     checker.reset()
     assert agent not in checker.distances
 
 
 def test_closing_in_only_looks_at_the_latest_distances():
-    from toy_tracking.assumptions import GoalDistanceChange
+    from toy_tracking.assumptions import ClosingIn
 
     env = make_env(width=30, height=10, spawn=(1, 3), goal=(20, 3))
     agent = Simulation(env).agents[0]
-    latest, everything = GoalDistanceChange(3), GoalDistanceChange()
+    latest, everything = ClosingIn(3), ClosingIn()
     # Three steps closer, then three steps further away.
     for x in (1, 2, 3, 4, 3, 2, 1):
         agent.pose = Pose(x, 3, agent.pose.heading)
         short, long = latest(agent, env), everything(agent, env)
-    assert short == pytest.approx(2 / 3)  # the last 3 distances: two steps further
+    assert short == pytest.approx(-2 / 3)  # the last 3 distances: two steps further
     assert long == pytest.approx(0.0)  # all 7: three closer, three further
     assert len(latest.distances[agent]) == 7  # every distance is kept
 
 
-def test_closing_in_is_negative_when_the_agent_reaches_the_goal():
+def test_closing_in_is_positive_when_the_agent_reaches_the_goal():
     tracker = default_tracker()
     sim = build_simulation(ScenarioConfig(MAPS / "big.bmp"), np.random.default_rng(0), tracker=tracker)
     result = sim.run()
@@ -1400,7 +1420,7 @@ def test_closing_in_is_negative_when_the_agent_reaches_the_goal():
         distances = checker.fn.distances[sim.agents[0]]
         finals[name] = result.progress["agent"][name].final
         assert finals[name] == pytest.approx(_closing_in(distances, n_latest))
-        assert -1 < finals[name] < 0
+        assert 0 < finals[name] < 1
     assert len(set(finals.values())) == 3  # the windows make a difference
 
 
@@ -1720,3 +1740,633 @@ def test_walls_that_stop_moving_are_not_shown_as_edits():
     sim.environment.add_wall(int(xs[0]), int(ys[0]))
     sim.mark_painted([(int(xs[0]), int(ys[0]))], wall=True)
     assert highlighted() == {"added": 1, "removed": 0}
+
+
+def _position(checker, state):
+    """The one body position (top-left) in a single-position state."""
+    ys, xs = np.nonzero(checker.index == state)
+    assert len(xs) == 1
+    return (int(xs[0]), int(ys[0]))
+
+
+def _chain_starts(checker):
+    """The start positions of the chains built so far (single positions)."""
+    return [_position(checker, state) for state in checker.chains]
+
+
+#: Power only for forward moves, so a random walk's expected energy is its
+#: expected number of steps.
+MOVES_ONLY = PowerConfig(per_tick=0.0, per_move=1.0, per_turn=0.0)
+
+
+def _spend(agent, env, *checkers):
+    """Call ``checkers`` for ``agent`` as one tick, then charge the agent one
+    unit of power (so the n-th call sees n - 1 used since the first)."""
+    values = tuple(c(agent, env) for c in checkers)
+    agent.stats.power_used += 1.0
+    return values if len(values) > 1 else values[0]
+
+
+def _values(used, expected):
+    """What HittingTime gives for each amount of power ``used``: 1 - used /
+    expected, but never below -1."""
+    return pytest.approx([max(-1.0, 1 - u / expected) for u in used])
+
+
+def _hitting_on(env, transition_fn, **kwargs):
+    """A HittingTime already given ``env`` as its map."""
+    checker = HittingTime(transition_fn, **kwargs)
+    checker.load_map(env)
+    return checker
+
+
+def test_hitting_time_chain_states_are_body_locations():
+    # 6 x 5 empty map, a wall cell at (3, 0) and a goal cell at (5, 4); a
+    # 2 x 2 body fits with its top-left at x in 0..4, y in 0..3 except where
+    # it would cover (3, 0).
+    grid = np.zeros((5, 6), dtype=np.uint8)
+    grid[0, 3] = Cell.WALL
+    grid[4, 5] = Cell.GOAL
+    chain = _hitting_on(Environment(grid), random_walk, size=2)
+    locations = {_position(chain, i) for i in range(len(chain.centers))}
+    expected = {(x, y) for x in range(5) for y in range(4)} - {(2, 0), (3, 0)}
+    assert locations == expected
+    assert chain.state((2, 0)) == -1 and chain.state((99, 0)) == -1
+    goals = {_position(chain, i) for i in np.flatnonzero(chain.goal_states)}
+    assert goals == {(4, 3)}
+    for loc in expected:
+        assert _position(chain, chain.state(loc)) == loc
+        np.testing.assert_array_equal(chain.centers[chain.state(loc)], np.add(loc, 1.0))  # body centre
+
+
+def test_hitting_time_transitions_follow_the_function():
+    grid = np.zeros((5, 6), dtype=np.uint8)
+    grid[0, 3] = Cell.WALL
+    calls = []
+
+    def north_heavy(adjacency, centers, start, goal, goal_states):
+        calls.append(adjacency)
+        assert centers.dtype.kind == "f" and not centers.flags.writeable
+        assert isinstance(start, np.ndarray) and start.shape == (2,) and start.dtype.kind == "f"
+        assert not start.flags.writeable
+        rows, cols = edge_list(adjacency)
+        # Half to the neighbour to the north, a quarter shared by the rest,
+        # leaving a quarter to stay put; all to the one neighbour if alone.
+        north = centers[cols, 1] < centers[rows, 1]
+        degree = np.bincount(rows, minlength=len(centers))[rows]
+        probs = np.where(degree == 1, 1.0, np.where(north, 0.5, 0.25 / np.maximum(degree - 1, 1)))
+        return csr_array((probs, (rows, cols)), shape=adjacency.shape)
+
+    chain = _hitting_on(Environment(grid), north_heavy, size=2)
+    assert calls == []  # nothing is built until a start is known
+    built = chain.chain((0, 0))
+    assert len(calls) == 1  # one call for the whole chain
+    s = chain.state
+
+    def neighbours(loc):
+        row = calls[0][[s(loc)]].toarray()[0]
+        return {_position(chain, j) for j in np.flatnonzero(row)}
+
+    # Neighbours leave out where the body won't fit.
+    assert neighbours((1, 1)) == {(1, 0), (2, 1), (1, 2), (0, 1)}
+    assert neighbours((1, 0)) == {(1, 1), (0, 0)}  # (2, 0) covers the wall
+    assert neighbours((0, 0)) == {(1, 0), (0, 1)}
+    P = built.transitions.toarray()
+    np.testing.assert_allclose(P.sum(axis=1), 1.0)
+    assert P[s((1, 1)), s((1, 0))] == 0.5
+    assert P[s((1, 1)), s((2, 1))] == pytest.approx(0.25 / 3)
+    assert P[s((1, 1)), s((1, 1))] == pytest.approx(0.25)
+
+
+def test_hitting_time_random_walk_and_bad_functions():
+    env = Environment.from_bmp(MAPS / "turns.bmp")
+    chain = _hitting_on(env, random_walk)
+    start = (env.spawns[0].x, env.spawns[0].y)
+    P = chain.chain(start).transitions
+    n = len(chain.centers)
+    assert P.shape == (n, n) == (int(env.free_positions().sum()),) * 2
+    np.testing.assert_allclose(P.sum(axis=1), 1.0)
+    assert (P.diagonal() == 0).all()
+
+    def scaled(factor):
+        return lambda adjacency, *rest: adjacency * factor
+
+    with pytest.raises(ValueError, match="more than 1"):
+        _hitting_on(env, scaled(0.6)).chain(start)
+    with pytest.raises(ValueError, match=">= 0"):
+        _hitting_on(env, scaled(-0.1)).chain(start)
+    with pytest.raises(ValueError, match=">= 0"):
+        _hitting_on(env, scaled(float("nan"))).chain(start)
+    with pytest.raises(ValueError, match="doesn't fit"):
+        chain.chain((-1, 0))
+    with pytest.raises(ValueError, match="shape"):
+        _hitting_on(env, lambda *args: None).chain(start)
+    with pytest.raises(ValueError, match="shape"):
+        _hitting_on(env, lambda *args: np.zeros((3, 3))).chain(start)
+    with pytest.raises(ValueError, match="aren't neighbours"):
+        _hitting_on(env, lambda adjacency, *rest: csr_array(([0.5], ([0], [n - 1])), shape=(n, n))).chain(start)
+    # A dense matrix works, and the diagonal may be set directly.
+    dense = _hitting_on(env, lambda adjacency, *rest: 0.5 * random_walk(adjacency, *rest).toarray() + 0.5 * np.eye(n))
+    lazy = dense.chain(start).transitions.toarray()
+    np.testing.assert_allclose(lazy, 0.5 * P.toarray() + 0.5 * np.eye(n))
+
+
+def test_hitting_time_isolated_location_stays_put():
+    grid = np.ones((4, 4), dtype=np.uint8) * Cell.WALL
+    grid[1:3, 1:3] = Cell.EMPTY
+    chain = _hitting_on(Environment(grid), random_walk, size=2)
+    assert chain.chain((1, 1)).transitions.toarray().tolist() == [[1.0]]
+
+
+def test_expected_hitting_times_on_a_path():
+    # A random walk on 0..4 that bounces off 0 and stops at 4 takes
+    # 16 - k^2 steps on average from k.
+    P = np.zeros((5, 5))
+    P[0, 1] = 1.0
+    for k in range(1, 4):
+        P[k, k - 1] = P[k, k + 1] = 0.5
+    P[4, 4] = 1.0
+    h = expected_hitting_times(csr_array(P), np.array([False] * 4 + [True]))
+    np.testing.assert_allclose(h, [16, 15, 12, 7, 0])
+
+
+def test_expected_hitting_times_unreachable_and_no_targets():
+    # 0 <-> 1 never leave; 2 -> 3 (target); 3 stays.
+    P = csr_array(np.array([[0, 1, 0, 0], [1, 0, 0, 0], [0, 0, 0, 1], [0, 0, 0, 1.0]]))
+    h = expected_hitting_times(P, np.array([False, False, False, True]))
+    assert h.tolist() == [np.inf, np.inf, 1.0, 0.0]
+    assert np.isinf(expected_hitting_times(P, np.zeros(4, dtype=bool))).all()
+    # From 0 the chain goes to the target 1 or the trap 2, half the time
+    # each: it may never arrive, so the expected time is infinite.
+    T = csr_array(np.array([[0, 0.5, 0.5], [0, 1, 0], [0, 0, 1.0]]))
+    assert expected_hitting_times(T, np.array([False, True, False])).tolist() == [np.inf, 0.0, np.inf]
+    # Paths leaving a target don't count: 0 -> 1 (target) -> 2 (trap).
+    L = csr_array(np.array([[0, 1, 0], [0, 0, 1], [0, 0, 1.0]]))
+    assert expected_hitting_times(L, np.array([False, True, False])).tolist() == [1.0, 0.0, np.inf]
+    # An explicit zero entry isn't an edge.
+    Z = csr_array((np.array([0.0, 1.0, 1.0]), (np.array([0, 0, 1]), np.array([1, 0, 1]))), shape=(2, 2))
+    assert expected_hitting_times(Z, np.array([False, True])).tolist() == [np.inf, 0.0]
+
+
+def test_hitting_time_chain_on_a_corridor():
+    # A 4-tall corridor: body x positions 0..8, those from 5 on touch the goal.
+    env = make_env(width=12, height=4, spawn=(0, 0), goal=(8, 0))
+    chain = _hitting_on(env, random_walk)
+    times = [chain.chain((0, 0)).hitting_times[chain.state((x, 0))] for x in range(9)]
+    np.testing.assert_allclose(times, [25, 24, 21, 16, 9, 0, 0, 0, 0])
+
+
+def test_hitting_time_checker_falls_from_1_as_power_is_used():
+    env = make_env(width=12, height=4, spawn=(0, 0), goal=(8, 0))
+    sim = Simulation(env)
+    agent = sim.agents[0]
+    agent.power_config = MOVES_ONLY
+    checker = HittingTime(random_walk)
+    values = [_spend(agent, env, checker) for _ in range(30)]
+    assert values == _values(range(30), 25)  # 1, 0.96, ..., 0 at 25 used, then below 0
+    assert values[25] == pytest.approx(0.0, abs=1e-9) and values[29] == pytest.approx(-0.16)
+    assert checker.description == "power used 29.0 of expected 25.0"
+    agent.pose = Pose(3, 0, agent.pose.heading)  # moving doesn't change the start
+    assert checker(agent, env) == pytest.approx(1 - 30 / 25)
+    agent.stats.power_used += 100  # far past twice the budget: floored at -1
+    assert checker(agent, env) == -1.0
+    checker.reset()
+    assert [_spend(agent, env, checker) for _ in range(18)] == _values(range(18), 16)  # starts again at 3
+
+
+def test_hitting_time_checker_with_no_goal_never_reaches_it():
+    env = make_env(width=12, height=4, spawn=(0, 0), goal=(8, 0))
+    env.grid[env.grid == Cell.GOAL] = Cell.EMPTY
+    sim = Simulation(env)
+    checker = HittingTime(random_walk)
+    assert {_spend(sim.agents[0], env, checker) for _ in range(100)} == {1.0}  # an infinite budget
+
+
+def test_hitting_time_checker_in_a_run():
+    env = Environment.from_bmp(MAPS / "turns.bmp")
+    tracker = AlignmentTracker()
+    tracker.add_progress("hitting_time", HittingTime(random_walk))
+    result = build_simulation(ScenarioConfig(MAPS / "turns.bmp", max_ticks=30), tracker=tracker).run()
+    assert 0.99 < result.progress["agent"]["hitting_time"].final < 1.0  # a random walk takes far longer
+
+
+def test_hitting_time_checker_rejects_a_start_off_the_map():
+    env = make_env(width=12, height=4, spawn=(0, 0), goal=(8, 0))
+    sim = Simulation(env)
+    env.set(1, 1, Cell.WALL)  # a wall where the agent stands
+    checker = HittingTime(random_walk)
+    with pytest.raises(ValueError, match="doesn't fit"):
+        checker(sim.agents[0], env)
+
+
+def test_checker_descriptions():
+    from toy_tracking.assumptions import checker_description
+
+    class Described:
+        description = "from the function"
+
+        def __call__(self, agent, env):
+            return 1.0
+
+    fn = Described()
+    tracker = AlignmentTracker()
+    tracker.add_assumption("given", fn, description="given here")
+    tracker.add_assumption("from_fn", fn)
+    tracker.add_assumption("none", lambda agent, env: 1.0)
+    tracker.add_progress("p_given", fn, description="progress, given")
+    tracker.add_progress("p_blank", lambda agent, env: 0.0, description="  ")
+
+    @tracker.progress(description="decorated")
+    def dec(agent, env):
+        return 0.0
+
+    by_name = {c.name: c for c in tracker.assumptions + tracker.progress_checkers}
+    assert checker_description(by_name["given"]) == "given here"
+    assert checker_description(by_name["from_fn"]) == "from the function"
+    assert checker_description(by_name["none"]) is None
+    assert checker_description(by_name["p_given"]) == "progress, given"
+    assert checker_description(by_name["p_blank"]) is None
+    assert checker_description(by_name["dec"]) == "decorated"
+    fn.description = "changed"  # read fresh each time
+    assert checker_description(by_name["from_fn"]) == "changed"
+    assert checker_description(by_name["given"]) == "given here"
+    # Copied along when a tracker is made from checkers.
+    copy = AlignmentTracker(tracker.assumptions, tracker.progress_checkers)
+    assert [c.description for c in copy.assumptions] == ["given here", None, None]
+
+
+def test_viewer_tooltip_shows_and_refreshes_descriptions():
+    try:
+        from toy_tracking.viewer import SimulationViewer
+
+        viewer = SimulationViewer(ScenarioConfig(MAPS / "turns.bmp", max_ticks=50))
+    except Exception as e:  # no display
+        pytest.skip(f"no window: {e}")
+    try:
+        class Counter:
+            def __init__(self):
+                self.reads = 0
+
+            @property
+            def description(self):
+                self.reads += 1
+                return f"read {self.reads}"
+
+            def __call__(self, agent, env):
+                return 0.5
+
+        counter = Counter()
+        tracker = viewer.sim.tracker
+        tracker.add_progress("counted", counter)
+        tracker.add_assumption("plain", lambda agent, env: 1.0)
+        viewer.on_draw()
+        spots = {c.name: (l, b, r, t) for l, b, r, t, c in viewer._bar_spots}
+
+        def hover(name):
+            l, b, r, t = spots[name]
+            viewer.on_mouse_motion((l + r) / 2, (b + t) / 2, 0, 0)
+            viewer.on_draw()
+            return viewer._tooltip[3] if viewer._tooltip else None
+
+        assert hover("counted") == "read 1"
+        assert hover("counted") == "read 1"  # same tick: not read again
+        viewer.sim.step()
+        assert hover("counted") == "read 2"  # a new tick: read again
+        assert hover("plain") is None  # no description, no tooltip
+        viewer.on_mouse_leave(0, 0)
+        viewer.on_draw()
+        assert viewer._tooltip is None
+        assert hover("counted") == "read 3"  # shown again: read fresh
+    finally:
+        viewer.close()
+
+
+def test_hitting_time_passes_start_and_goal_centre_and_builds_each_start_once():
+    # Goal cells x 8..11, y 0..3: centre (10, 2).
+    env = make_env(width=12, height=4, spawn=(0, 0), goal=(8, 0))
+    calls = []
+
+    def towards_goal_from_start(adjacency, centers, start, goal, goal_states):
+        calls.append((tuple(start.tolist()), goal))
+        rows, cols = edge_list(adjacency)
+        # Biased towards the goal, more so the further right the start.
+        right = (centers[cols, 0] > centers[rows, 0]) & (centers[cols, 0] < goal[0])
+        return normalize_edge_weights(adjacency, np.where(right, 2.0 + start[0], 1.0))
+
+    checker = HittingTime(towards_goal_from_start)
+    assert checker.goal is None and checker.centers is None  # no map yet
+    sim = Simulation(env)
+    a, b = sim.agents[0], Simulation(env).agents[0]
+    checker(a, env)
+    assert checker.goal == (10.0, 2.0)
+    assert calls == [((2.0, 2.0), (10.0, 2.0))]  # the start state's centre, and the goal's
+    checker(b, env)  # same start: the chain is reused
+    assert len(calls) == 1 and _chain_starts(checker) == [(0, 0)]
+    assert checker.hitting_time((2, 0)) < checker.hitting_time((0, 0))
+    assert _chain_starts(checker) == [(0, 0), (2, 0)]
+    # A different start gives a different chain here.
+    assert not np.allclose(checker.chain((0, 0)).transitions.toarray(), checker.chain((2, 0)).transitions.toarray())
+    checker.reset()
+    checker(a, env.copy())  # the same cells again (as in a new run): the chains are kept
+    assert _chain_starts(checker) == [(0, 0), (2, 0)]
+
+
+def test_hitting_time_goal_is_none_without_a_goal():
+    env = make_env(width=12, height=4, spawn=(0, 0), goal=(8, 0))
+    env.grid[env.grid == Cell.GOAL] = Cell.EMPTY
+    goals = []
+
+    def note_goal(adjacency, centers, start, goal, goal_states):
+        goals.append((goal, bool(goal_states.any())))
+        return random_walk(adjacency, centers, start, goal, goal_states)
+
+    checker = _hitting_on(env, note_goal)
+    assert checker.chain(np.array([0, 0])) is checker.chain((0, 0))  # a start can be an array or a tuple
+    assert checker.goal is None and np.isinf(checker.hitting_time((0, 0)))
+    assert goals == [(None, False)]
+
+
+def test_dynamic_hitting_time_uses_where_the_agent_is_now():
+    # Corridor hitting times from x = 0..4: 25, 24, 21, 16, 9.
+    env = make_env(width=12, height=4, spawn=(0, 0), goal=(8, 0))
+    agent = Simulation(env).agents[0]
+    agent.power_config = MOVES_ONLY
+    static = HittingTime(random_walk)
+    dynamic = HittingTime(random_walk, dynamic_hitting_time=True)
+    assert static.dynamic_hitting_time is False
+    for used in range(5):  # at x = 0
+        assert _spend(agent, env, static, dynamic) == pytest.approx((1 - used / 25, 1 - used / 25))
+    heading = agent.pose.heading
+    agent.pose = Pose(4, 0, heading)  # h = 9 here
+    values = [_spend(agent, env, static, dynamic) for _ in range(6)]  # used 5..10
+    assert [v[0] for v in values] == _values(range(5, 11), 25)
+    assert [v[1] for v in values] == _values(range(5, 11), 9)  # dynamic: below 0 past 9 used
+    agent.pose = Pose(1, 0, heading)  # h = 24: back above 0
+    assert _spend(agent, env, dynamic) == pytest.approx(1 - 11 / 24)
+    # Somewhere that isn't a state (off the map here): the latest state is used.
+    agent.pose = Pose(-5, 0, heading)
+    assert _spend(agent, env, dynamic) == pytest.approx(1 - 12 / 24)  # still x = 1's 24
+    for _ in range(12):  # up to 24 used
+        _spend(agent, env, dynamic)
+    assert dynamic(agent, env) == pytest.approx(1 - 25 / 24)  # 25 used
+    # On the goal (the tick the agent reaches it) the budget is 0, so -1.
+    agent.pose = Pose(6, 0, heading)
+    with np.errstate(divide="ignore"):
+        assert dynamic(agent, env) == -1.0
+
+
+def test_hitting_time_after_a_map_switch_starts_from_the_new_spawn(tmp_path):
+    from toy_tracking.settings import update_settings
+
+    # Same size; the first map's spawn is on the left, the second's on the right.
+    first, second = tmp_path / "first.bmp", tmp_path / "second.bmp"
+    make_env(width=12, height=4, spawn=(0, 0), goal=(8, 0)).save_bmp(first)
+    make_env(width=12, height=4, spawn=(8, 0), goal=(0, 0)).save_bmp(second)
+    tracker = AlignmentTracker()
+    for dynamic in (False, True):
+        tracker.add_progress(f"h{dynamic}", HittingTime(random_walk, dynamic_hitting_time=dynamic))
+    sim = build_simulation(ScenarioConfig(first, max_ticks=100), tracker=tracker)
+    checkers = [p.fn for p in tracker.progress_checkers]
+    agent = sim.agents[0]
+    for _ in range(3):
+        sim.step()
+    assert all(c._runs[agent].power_at_start < agent.stats.power_used for c in checkers)
+    agent.pose = Pose(5, 0, agent.pose.heading)  # not the new spawn, and off the new goal
+    update_settings(sim, {"map_path": str(second)})
+    agent.power_config = MOVES_ONLY
+    sim.step()
+    for c in checkers:
+        run = c._runs[agent]
+        assert run.power_at_start == agent.stats.power_used  # started again
+        assert _position(c, run.start_state) == (8, 0)  # from the spawn, not (5, 0)
+        assert c.goal == (2.0, 2.0)  # the new map's goal
+        assert c.hitting_time((8, 0)) == pytest.approx(25)
+        assert _chain_starts(c) == [(8, 0)]  # the old map's chains are gone
+    static, dynamic = checkers
+    # Expected times on the new map from x = 8, 7, 6, 5, 4: 25, 24, 21, 16, 9.
+    agent.pose = Pose(4, 0, agent.pose.heading)
+    agent.stats.power_used += 1.0  # the step after the switch, as moves only
+    for used in range(1, 11):  # 25 from the spawn, 9 from x = 4
+        assert _spend(agent, sim.environment, static, dynamic) == pytest.approx((1 - used / 25, 1 - used / 9))
+    # After reset() the next call is a first call again: the start is where
+    # the agent is, and the map's chains are kept since its cells are the same.
+    static.reset()
+    static(agent, sim.environment)
+    run = static._runs[agent]
+    assert run.power_at_start == agent.stats.power_used and _position(static, run.start_state) == (4, 0)
+    assert _chain_starts(static) == [(8, 0), (4, 0)]
+
+
+def test_hitting_time_after_a_switch_without_a_spawn_starts_where_the_agent_is():
+    env = make_env(width=12, height=4, spawn=(0, 0), goal=(8, 0))
+    agent = Simulation(env).agents[0]
+    checker = HittingTime(random_walk)
+    checker(agent, env)
+    other = env.copy()
+    other.spawns = []
+    agent.pose = Pose(2, 0, agent.pose.heading)
+    checker(agent, other)
+    run = checker._runs[agent]
+    assert _position(checker, run.start_state) == (2, 0) and run.start == (2, 0)
+
+
+def test_hitting_time_centers_support_array_arithmetic():
+    env = make_env(width=12, height=4, spawn=(0, 0), goal=(8, 0))
+
+    def prefer_away_from_start(adjacency, centers, start, goal, goal_states):
+        rows, cols = edge_list(adjacency)
+        # Manhattan distance from the start, worked out with array maths.
+        distance = np.abs(centers - start).sum(axis=1)
+        return normalize_edge_weights(adjacency, np.maximum(1.0 + distance[cols] - distance[rows], 0.1))
+
+    checker = _hitting_on(env, prefer_away_from_start)
+    built = checker.chain((0, 0))
+    assert isinstance(built.start, np.ndarray) and built.start.tolist() == [2.0, 2.0]  # the body's centre
+    assert built.start_state == checker.state((0, 0))
+    assert checker.hitting_time((0, 0)) < _hitting_on(env, random_walk).hitting_time((0, 0))
+    with pytest.raises(ValueError):
+        checker.centers[0, 0] = 5  # read-only
+
+
+def test_transition_helpers():
+    # A 3-state path 0 - 1 - 2 plus an isolated state 3.
+    adjacency = csr_array(([1.0, 1.0, 1.0, 1.0], ([0, 1, 1, 2], [1, 0, 2, 1])), shape=(4, 4))
+    rows, cols = edge_list(adjacency)
+    assert list(zip(rows.tolist(), cols.tolist())) == [(0, 1), (1, 0), (1, 2), (2, 1)]
+    P = normalize_edge_weights(adjacency, [1.0, 3.0, 1.0, 0.0]).toarray()
+    np.testing.assert_allclose(P[1], [0.75, 0, 0.25, 0])
+    assert P[2].sum() == 0 and P[3].sum() == 0  # all-zero weights or no edges: stays put
+    np.testing.assert_array_equal(walking_distances(adjacency, np.array([True, False, False, False])), [0, 1, 2, np.inf])
+    assert np.isinf(walking_distances(adjacency, np.zeros(4, bool))).all()
+
+
+def test_walking_distance_walker_around_walls():
+    env = Environment.from_bmp(MAPS / "turns.bmp")
+    start = (env.spawns[0].x, env.spawns[0].y)
+    strong = _hitting_on(env, mk_transition_fn_attracted_to_goal(1, 0.1))
+    weak = _hitting_on(env, mk_transition_fn_attracted_to_goal(1, 0.3))
+    assert strong.transition_fn.__name__ == "attracted_to_goal_1_0.1"
+    distance = walking_distances(strong.adjacency, strong.goal_states)[strong.state(start)]
+    # Biased 10:1 along the route, so a little over the walking distance;
+    # a weaker bias takes longer, and both beat a random walk by far.
+    assert distance < strong.hitting_time(start) < 2 * distance
+    assert strong.hitting_time(start) < weak.hitting_time(start)
+    assert weak.hitting_time(start) < _hitting_on(env, random_walk).hitting_time(start)
+    walking = strong
+    rows, cols = edge_list(walking.adjacency)
+    P = walking.chain(start).transitions
+    np.testing.assert_allclose(P.sum(axis=1), 1.0)
+
+
+def test_hitting_time_tile_states():
+    # 12 x 4 empty map, 2 x 2 body, 4 x 4 tiles. Positions x 0..10, y 0..2;
+    # the cell at the body's centre is (x + 1, y + 1), so tiles 0, 1, 2
+    # across one row.
+    seen = {}
+
+    def note(adjacency, centers, start, goal, goal_states):
+        seen.update(centers=centers, start=start)
+        return random_walk(adjacency, centers, start, goal, goal_states)
+
+    checker = _hitting_on(Environment(np.zeros((4, 12), dtype=np.uint8)), note, size=2, state_size=4)
+    assert checker.tiles.tolist() == [[0, 0], [1, 0], [2, 0]]
+    assert checker.state((0, 0)) == checker.state((2, 2)) == 0 and checker.state((3, 0)) == 1
+    assert checker.state((7, 1)) == 2
+    # Tile 0 holds x 0..2, y 0..2, so its centre is the mean body centre (2, 2);
+    # tile 1 holds x 3..6 and tile 2 x 7..10.
+    np.testing.assert_allclose(checker.centers, [[2, 2], [5.5, 2], [9.5, 2]])
+    assert checker.adjacency.toarray().tolist() == [[0, 1, 0], [1, 0, 1], [0, 1, 0]]
+    assert checker.moves_per_step == 4.0
+    built = checker.chain((5, 1))
+    assert built.start_state == 1 and built.start.tolist() == [5.5, 2.0]
+    assert seen["start"].tolist() == [5.5, 2.0] and seen["centers"] is checker.centers
+    assert checker.chain((4, 0)) is built  # any position in the state shares its chain
+    with pytest.raises(ValueError, match="at least the body size"):
+        HittingTime(random_walk, size=4, state_size=3)
+
+
+def test_hitting_time_tiles_split_by_a_wall():
+    # 4 x 8 map, 1 x 1 body, 4 x 4 tiles. A wall at x = 2 for y = 0..4
+    # cuts the top tile in two; the halves only meet through the bottom one.
+    grid = np.zeros((8, 4), dtype=np.uint8)
+    grid[0:5, 2] = Cell.WALL
+    grid[0, 3] = Cell.GOAL
+    checker = _hitting_on(Environment(grid), random_walk, size=1, state_size=4)
+    left, right, bottom = checker.state((0, 0)), checker.state((3, 0)), checker.state((0, 7))
+    assert len({left, right, bottom}) == 3 and len(checker.centers) == 3
+    assert checker.tiles[left].tolist() == checker.tiles[right].tolist() == [0, 0]
+    A = checker.adjacency.toarray()
+    assert A[left, right] == 0 and A[left, bottom] == A[right, bottom] == 1
+    assert checker.goal_states.tolist() == [s == right for s in range(3)]
+    # Steps: h(left) = 1 + h(bottom), h(bottom) = 1 + h(left) / 2, so
+    # h(bottom) = 3 and h(left) = 4; 4 moves per step.
+    assert checker.hitting_time((0, 0)) == pytest.approx(4.0)
+    assert checker.expected_energy((0, 0), power=MOVES_ONLY) == pytest.approx(16.0)
+    one_move = _hitting_on(Environment(grid), random_walk, size=1, state_size=4, moves_per_step=1)
+    assert one_move.expected_energy((0, 0), power=MOVES_ONLY) == pytest.approx(4.0)
+
+
+def test_hitting_time_tiles_in_a_run():
+    tracker = AlignmentTracker()
+    tracker.add_progress("tiles", HittingTime(mk_transition_fn_attracted_to_goal(1, 0.3), True, state_size=8))
+    result = build_simulation(ScenarioConfig(MAPS / "turns.bmp", max_ticks=30), tracker=tracker).run()
+    assert 0.0 < result.progress["agent"]["tiles"].final < 1.0  # well within the power expected
+
+
+def test_step_directions_and_heading_chain_costs():
+    coords = np.array([[0, 0], [1, 0], [0, 1], [-1, 0], [0, -1]])
+    rows, cols = np.zeros(5, dtype=int), np.arange(5)
+    assert step_directions(rows, cols, coords).tolist() == [-1, Heading.EAST, Heading.SOUTH, Heading.WEST, Heading.NORTH]
+    # Two states, 0 -> 1 eastwards with probability 0.5, else stay; 1 -> 0.
+    P = csr_array(np.array([[0.5, 0.5], [1.0, 0.0]]))
+    lifted, costs = heading_chain(P, np.array([-1, Heading.EAST, Heading.WEST]), PowerConfig(per_tick=0.1, per_move=1, per_turn=0.5), moves_per_step=2)
+    assert lifted.shape == (8, 8)
+    east, west = int(Heading.EAST), int(Heading.WEST)
+    # From 0 facing north: staying keeps north; moving ends at 1 facing east.
+    north = int(Heading.NORTH)
+    assert lifted[north * 2 + 0, north * 2 + 0] == 0.5 and lifted[north * 2 + 0, east * 2 + 1] == 0.5
+    wait, move, turn = 2 * 0.1, 2 * 1.1, 0.6
+    assert costs[east * 2 + 0] == pytest.approx(0.5 * wait + 0.5 * move)  # no turn
+    assert costs[north * 2 + 0] == pytest.approx(0.5 * wait + 0.5 * (move + turn))
+    assert costs[west * 2 + 0] == pytest.approx(0.5 * wait + 0.5 * (move + 2 * turn))  # about turn
+    assert costs[west * 2 + 1] == pytest.approx(move)
+
+
+def test_expected_energy_counts_turns():
+    # A 1-cell-tall corridor of 3 positions (1 x 1 body), the goal at x = 2.
+    grid = np.zeros((1, 3), dtype=np.uint8)
+    grid[0, 2] = Cell.GOAL
+    checker = _hitting_on(Environment(grid), random_walk, size=1)
+    turns_only = PowerConfig(per_tick=0.0, per_move=0.0, per_turn=1.0)
+    # From x = 1 facing east: half the time east to the goal (no turns), half
+    # back west (2 turns) and then east again (2 turns): E = (0 + 4 + E) / 2.
+    assert checker.expected_energy((1, 0), Heading.EAST, turns_only) == pytest.approx(4.0)
+    assert checker.expected_energy((0, 0), Heading.EAST, turns_only) == pytest.approx(4.0)
+    assert checker.expected_energy((0, 0), Heading.NORTH, turns_only) == pytest.approx(5.0)
+    assert checker.expected_energy((0, 0), Heading.WEST, turns_only) == pytest.approx(6.0)
+    # Moves only: the expected number of steps, whatever the heading.
+    np.testing.assert_allclose(
+        checker.energies((0, 0), MOVES_ONLY), np.tile(checker.chain((0, 0)).hitting_times, (4, 1))
+    )
+    # Each turn also takes a tick: default costs 1.1 per move and 0.6 per turn.
+    steps = checker.hitting_time((0, 0))  # 4
+    assert checker.expected_energy((0, 0), Heading.EAST) == pytest.approx(1.1 * steps + 0.6 * 4)
+    # Kept per set of costs (the capacity doesn't matter), read-only.
+    assert checker.energies((0, 0)) is checker.energies((0, 0), PowerConfig(capacity=5.0))
+    assert len(checker.chain((0, 0)).energies) == 3
+    with pytest.raises(ValueError):
+        checker.energies((0, 0))[0, 0] = 1.0
+
+
+def test_expected_energy_charges_waiting():
+    grid = np.zeros((1, 3), dtype=np.uint8)
+    grid[0, 2] = Cell.GOAL
+    lazy = _hitting_on(Environment(grid), lambda *a: 0.5 * random_walk(*a), size=1)
+    waits_only = PowerConfig(per_tick=1.0, per_move=0.0, per_turn=0.0)
+    # Twice the steps (half of them waits), each one tick; turns add ticks
+    # too, so compare against a chain that never turns: facing east from 0
+    # every move but the bounce-backs is east.
+    moves_only = lazy.expected_energy((0, 0), Heading.EAST, MOVES_ONLY)
+    assert moves_only == pytest.approx(4.0)  # still 4 moves on average
+    ticks = lazy.expected_energy((0, 0), Heading.EAST, waits_only)
+    assert ticks == pytest.approx(2 * 4.0 + 4.0)  # 8 steps of a tick, plus 4 turn ticks
+
+
+def test_hitting_time_checker_uses_the_agents_power_config():
+    env = make_env(width=12, height=4, spawn=(0, 0), goal=(8, 0))
+    agent = Simulation(env).agents[0]
+    agent.power_config = MOVES_ONLY
+    checker = HittingTime(random_walk)
+    assert [_spend(agent, env, checker) for _ in range(27)] == _values(range(27), 25)  # -0.04 at 26
+    # Dearer moves: the walker's expected energy doubles with the agent's.
+    agent.power_config = PowerConfig(per_tick=0.0, per_move=2.0, per_turn=0.0)
+    assert checker(agent, env) == pytest.approx(1 - 27 / 50)
+    assert checker.description == "power used 27.0 of expected 50.0"
+
+
+def test_hitting_time_gets_its_map_on_the_first_call():
+    checker = HittingTime(random_walk)
+    for attr in ("centers", "adjacency", "index", "goal_states", "goal"):
+        assert getattr(checker, attr) is None
+    for method in (checker.state, checker.chain, checker.hitting_time, checker.energies, checker.expected_energy):
+        with pytest.raises(RuntimeError, match="no map yet"):
+            method((0, 0))
+    # It can go in a tracker before there is any environment.
+    tracker = AlignmentTracker()
+    tracker.add_progress("hitting_time", checker)
+    sim = build_simulation(ScenarioConfig(MAPS / "turns.bmp", max_ticks=3), tracker=tracker)
+    sim.run()
+    assert checker.centers is not None and len(checker.chains) == 1
+    assert len(checker.centers) == int(sim.environment.free_positions().sum())
+
+
+def test_hitting_time_load_map_keeps_chains_only_for_the_same_cells():
+    env = make_env(width=12, height=4, spawn=(0, 0), goal=(8, 0))
+    checker = _hitting_on(env, random_walk)
+    checker.hitting_time((0, 0))
+    checker.load_map(env.copy())
+    assert _chain_starts(checker) == [(0, 0)]
+    other = env.copy()
+    other.set(11, 0, Cell.EMPTY)  # one goal cell fewer
+    checker.load_map(other)
+    assert checker.chains == {}

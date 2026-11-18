@@ -1,0 +1,589 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{lmodern}
+\usepackage[T1]{fontenc}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+\definecolor{codebg}{gray}{0.96}
+\lstset{
+  language=Python,
+  basicstyle=\ttfamily\small,
+  backgroundcolor=\color{codebg},
+  keywordstyle=\color{blue!60!black}\bfseries,
+  commentstyle=\color{green!40!black}\itshape,
+  stringstyle=\color{red!50!black},
+  frame=single, rulecolor=\color{gray!40},
+  columns=fullflexible, keepspaces=true,
+  breaklines=true, showstringspaces=false,
+  xleftmargin=4pt, xrightmargin=4pt,
+}
+
+\newtheorem{claim}{Claim}
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}
+\newtheorem{example}{Example}
+
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\Prob}{\mathbb{P}}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\title{Hitting Times in \code{toy\_tracking}\\[4pt]\large A tutorial on the \code{HittingTime} checker}
+\date{}
+
+\begin{document}
+\maketitle
+
+\noindent This tutorial explains what the \code{HittingTime} progress checker in
+\code{toy\_tracking/assumptions.py} computes and how. Section~\ref{sec:chain}
+builds the Markov chain from the map, Section~\ref{sec:def} defines the expected
+hitting time, Sections~\ref{sec:equations}--\ref{sec:minimal} derive the equations
+and explain why the code solves them in two stages, Section~\ref{sec:energy}
+turns steps into the power the agent would spend, which is what the checker
+compares, Section~\ref{sec:example} works through examples by hand, and
+Section~\ref{sec:code} walks through the code.
+
+The idea behind the checker: the chain is a \emph{reference walker}, and the
+expected cost of its trip to the goal is an upper bound on what the agent
+should need. An agent that is doing its job should beat a walker that moves
+with no plan, so once the agent has used more power than the walker's
+expected energy, it is not making progress.
+
+\section{The Markov chain}\label{sec:chain}
+
+\paragraph{States.} The agent's body is a $4 \times 4$ square, described by its
+top-left cell $(x, y)$. A \emph{position} is any place where the body fits
+without touching a wall. By default every position is a state:
+\[
+  S = \{\, (x, y) : \text{the } 4\times4 \text{ body at } (x,y) \text{ is on the map and covers no wall} \,\}.
+\]
+(Section~\ref{sec:tiles} describes the bigger states \code{state\_size} gives.)
+The heading is \emph{not} part of the state: the transition probabilities
+depend only on where the walker is. (Section~\ref{sec:energy} adds the heading
+back, only to charge for turns.) The checker is made without a
+map, since none exists yet when the tracker is set up. The states are worked out
+from the map the first time the checker is called (and again after a map
+switch), as it is then, treating every wall and goal as stationary. Goals do not block movement, so locations on a goal are states too.
+The \emph{target set} is
+\[
+  A = \{\, s \in S : \text{the body at } s \text{ covers at least one goal cell} \,\}.
+\]
+Each state has a \emph{centre} $c_s$, in cells: for a position $(x, y)$ it is the
+body's centre $(x + 2,\ y + 2)$.
+
+\paragraph{Neighbours.} The agent moves one cell at a time in the direction it
+faces, so the neighbours of $s = (x, y)$ are the states one step away:
+\[
+  N(s) = \big\{\, (x, y-1),\ (x+1, y),\ (x, y+1),\ (x-1, y) \,\big\} \cap S
+  \qquad \text{(north, east, south, west)}.
+\]
+The \emph{adjacency matrix} $E$ records them: $E_{st} = 1$ if $t \in N(s)$ and
+$0$ otherwise. Moving between neighbours works both ways, so $E$ is symmetric.
+
+\paragraph{Transition probabilities.} The user supplies a function that is
+called once per chain and returns the whole matrix,
+$f(E, C, c_0, g, A) = M$. Here $C$ lists each state's centre $c_s$,
+$c_0$ is the centre of the state the agent starts in, $A$ is the target set above and
+\[
+  g = \frac{1}{|G|} \sum_{(x,y) \in G} \big(x + \tfrac12,\ y + \tfrac12\big)
+\]
+is the centre of the goal, the mean of the centres of the goal cells $G$
+(\code{None} if the map has no goal). In the code, $E$ is a SciPy sparse matrix,
+$C$ a read-only $n \times 2$ float array and $c_0$ a read-only float array
+holding $(x, y)$, so the function can work on every state at once, for
+instance \code{np.abs(centers - start).sum(axis=1)} for every state's
+Manhattan distance from the start. Centres, $c_0$ and $g$ are all in cells,
+so they can be compared whatever the states are. $M$ may be non-zero only on edges of $E$ and
+on the diagonal, and must satisfy
+\[
+  M_{st} \ge 0, \qquad \sum_{t} M_{st} \le 1 .
+\]
+Whatever a row leaves over is the probability of staying put, which models
+turning or waiting. The transition matrix $P$ is therefore
+\[
+  P_{st} = M_{st} \quad (t \ne s), \qquad
+  P_{ss} = M_{ss} + 1 - \sum_{t} M_{st}.
+\]
+Each row sums to 1. Because $f$ may depend on the start state $s_0$, so does $P$:
+strictly there is one chain $P^{(s_0)}$ per start state, and everything below is
+computed for the start in question. On \code{big.bmp} there are 33{,}290 states and each row has
+at most five non-zero entries, so $P$ is stored as a sparse matrix.
+
+Three helpers make such functions short. \code{edge\_list(E)} gives every edge
+as arrays \code{rows}, \code{cols} (edge $k$ goes from \code{rows[k]} to
+\code{cols[k]}), so a per-edge quantity is one array operation.
+\code{normalize\_edge\_weights(E, w)} turns one non-negative weight per edge
+into probabilities proportional to the weights, each row summing to 1.
+\code{walking\_distances(E, A)} gives each state's walking distance to the goal:
+the fewest moves on a route that goes around walls (one breadth-first search).
+The supplied \code{random\_walk} gives every edge weight 1, so every neighbour is
+equally likely and the walker never stays put; it ignores $s_0$, $g$ and $A$.
+\code{mk\_transition\_fn\_attracted\_to\_goal(a, b)} makes a function that gives
+weight $a$ to the neighbour one step closer to the goal along the shortest
+route and $b$ to the others; the default tracker uses $a = 1$, $b = 0.3$.
+
+\subsection{Bigger states: tiles}\label{sec:tiles}
+
+With \code{state\_size} $= T$ (at least the body size), the map is cut into
+$T \times T$ tiles, the first with its top-left at $(0, 0)$. A position $(x, y)$
+belongs to the tile holding the cell at the body's centre,
+\[
+  \tau(x, y) = \Big( \big\lfloor (x + 2)/T \big\rfloor,\ \big\lfloor (y + 2)/T \big\rfloor \Big).
+\]
+A state is a \emph{piece} of a tile: positions in the same tile that the body
+can move between, one step at a time, without leaving the tile. Usually a tile is
+one piece, but a wall across a tile splits it, one state per side. Without this
+the chain could step from one side of a wall to the other through the tile that
+holds both. Two states are neighbours when one step takes a body from a position
+in one to a position in the other; $E$ is built from the position-level edges,
+dropping those that stay inside a state. A state is a target if any of its
+positions is. Its centre $c_s$ is the mean of its positions' body centres, the
+middle of where the body can be in it.
+
+One step of a tile chain moves a whole tile, about $T$ cells, so a step to a
+neighbour stands for $\kappa$ forward moves, the \emph{moves per step}: $1$
+for single positions and $T$ for tiles by default (the moves it takes to cross
+a tile in a straight line; \code{moves\_per\_step} changes it).
+Section~\ref{sec:energy} charges each step accordingly. Tiles give far fewer
+states (681 on \code{big.bmp} with $T = 8$, against 33{,}290), so a chain takes
+milliseconds, but the chain sees the map more coarsely.
+
+Tiles also change \emph{which} walker the bound is for. A random walk on single
+positions spends most of its time shuffling back and forth in small areas. A
+random walk on tiles cannot: each step moves a whole tile, charged as a
+straight crossing. It is a random walk at a coarser scale, a less naive
+reference walker, so it gives a tighter bound, and still a fair one for an
+agent that moves purposefully over short distances.
+
+\section{Hitting times}\label{sec:def}
+
+Let $X_0, X_1, X_2, \dots$ be the chain. Steps are the chain's own unit of
+time; Section~\ref{sec:energy} turns them into power.
+
+\begin{definition}
+The \emph{hitting time} of $A$ is the first step at which the chain is in $A$:
+\[
+  T_A = \min\{\, t \ge 0 : X_t \in A \,\}, \qquad \text{with } \min\varnothing = \infty .
+\]
+The \emph{expected hitting time} from state $i$ is
+\[
+  h_i = \E_i[T_A] \in [0, \infty],
+\]
+where $\E_i$ means the chain starts at $X_0 = i$.
+\end{definition}
+
+\noindent If there is any chance that the chain never reaches $A$ from $i$, so
+that $\Prob_i(T_A = \infty) > 0$, then $h_i = \infty$, even if the chance is small.
+
+\section{The equations: first-step analysis}\label{sec:equations}
+
+If $i \in A$ then $T_A = 0$, so $h_i = 0$. If $i \notin A$, the chain takes one
+step to some $j$ with probability $P_{ij}$. By the Markov property it then
+behaves as a new chain started at $j$, so it needs $h_j$ more steps on average.
+Averaging over the first step gives
+\begin{equation}\label{eq:system}
+  h_i =
+  \begin{cases}
+    0, & i \in A,\\[2pt]
+    1 + \displaystyle\sum_{j \in S} P_{ij}\, h_j, & i \notin A.
+  \end{cases}
+\end{equation}
+
+\noindent A standard theorem (e.g.\ Norris, \emph{Markov Chains}, Theorem~1.3.5)
+says that the vector of expected hitting times is the \textbf{minimal
+non-negative solution} of \eqref{eq:system}, with $\infty$ allowed. That is,
+$h \ge 0$ solves \eqref{eq:system}, and $h_i \le g_i$ for every $i$ whenever
+$g \ge 0$ is any other solution.
+
+\section{Why the code does not just solve the linear system}\label{sec:minimal}
+
+Write $B = S \setminus A$ for the non-target states and $Q = P_{BB}$ for the
+rows and columns of $P$ belonging to $B$. On $B$, \eqref{eq:system} reads
+\[
+  h_B = \mathbf{1} + Q\, h_B
+  \quad\Longleftrightarrow\quad
+  (I - Q)\, h_B = \mathbf{1}.
+\]
+It is tempting to call a linear solver on this directly, but that goes wrong
+whenever the chain may never reach $A$.
+
+\begin{example}[A trap makes the system singular]
+If a state $t \notin A$ has $P_{tt} = 1$ (it can never leave), its equation is
+$h_t = 1 + h_t$. No finite number satisfies this, so the only solution is
+$h_t = \infty$. In matrix form, row $t$ of $I - Q$ is all zeros, so $I - Q$ is
+singular and the solver fails.
+\end{example}
+
+\begin{example}[Removing only the traps gives a wrong finite answer]
+Take three states: from $0$ the chain moves to the target $1$ or to a trap $2$,
+each with probability $\tfrac12$:
+\[
+  P = \begin{pmatrix} 0 & \tfrac12 & \tfrac12 \\ 0 & 1 & 0 \\ 0 & 0 & 1 \end{pmatrix},
+  \qquad A = \{1\}.
+\]
+State $2$ cannot reach $A$, so $h_2 = \infty$. If we drop state $2$ and solve
+on what remains, $h_0 = 1 + \tfrac12 h_1 = 1$. That is wrong: half the time the
+chain never arrives, so $h_0 = 1 + \tfrac12 \cdot 0 + \tfrac12 \cdot \infty = \infty$.
+\end{example}
+
+\noindent So the code first finds every state with $h_i = \infty$ using graph
+searches, and only then solves the linear system on the states that remain.
+
+\subsection*{Stage 1: find the infinite states}
+
+Treat $P$ as a directed graph with an edge $i \to j$ whenever $P_{ij} > 0$.
+Zero entries are not edges.
+
+\begin{enumerate}
+  \item \textbf{Doomed states.} $D$ is the set of states with no path to $A$.
+  The code finds the states that \emph{do} have a path by searching backwards
+  (along reversed edges) from $A$, and $D$ is the rest.
+  \item \textbf{Risky states.} $R$ is the set of states with a path to $D$
+  that does not pass through $A$. The edges out of target states are removed
+  first, because the chain stops counting once it reaches $A$. The search runs
+  backwards from $D$, so $D \subseteq R$.
+  \item The \textbf{finite states} are $F = S \setminus (A \cup R)$.
+\end{enumerate}
+
+\begin{claim}
+For $i \in R$, $h_i = \infty$.
+\end{claim}
+\begin{proof}
+There is a path $i = s_0 \to s_1 \to \dots \to s_m \in D$ that avoids $A$, and
+it has positive probability $\prod_\ell P_{s_\ell s_{\ell+1}}$. Once the chain is
+in $D$ it can never reach $A$. So $\Prob_i(T_A = \infty) > 0$ and $h_i = \infty$.
+\end{proof}
+
+\begin{claim}
+For $i \in F$, $\Prob_i(T_A < \infty) = 1$ and $h_i < \infty$.
+\end{claim}
+\begin{proof}
+Before reaching $A$, the chain started in $F$ stays in $F$: a state reachable
+from $i$ without passing through $A$ that could reach $D$ would make $i$ risky.
+Each $j \in F$ has a path to $A$, of length at most $|S|$, with positive
+probability. Because $F$ is finite, there is an $\varepsilon > 0$ with
+$\Prob_j(T_A \le |S|) \ge \varepsilon$ for every $j \in F$. Applying this
+repeatedly gives $\Prob_i(T_A > k|S|) \le (1-\varepsilon)^k$, so
+$\E_i[T_A] = \sum_{t \ge 0} \Prob_i(T_A > t) < \infty$.
+\end{proof}
+
+\subsection*{Stage 2: solve on the finite states}
+
+On $F$ the equations become $(I - Q_F)\, h_F = \mathbf{1}$, with
+$Q_F = P_{FF}$. The terms involving $A$ drop out because $h_A = 0$, and no
+state of $F$ has an edge into $R$.
+
+\begin{claim}
+$I - Q_F$ is invertible, and its solution is exactly $h_F$.
+\end{claim}
+\begin{proof}
+The row sums of $Q_F^{\,t}$ are $\Prob_i(T_A > t)$, which go to $0$ as
+$t \to \infty$ by the previous claim. Hence $Q_F^{\,t} \to 0$, the spectral
+radius of $Q_F$ is below 1, and
+\[
+  (I - Q_F)^{-1}\mathbf{1} \;=\; \sum_{t=0}^{\infty} Q_F^{\,t}\, \mathbf{1}
+  \;=\; \Big(\sum_{t=0}^{\infty} \Prob_i(T_A > t)\Big)_{i \in F}
+  \;=\; \big(\E_i[T_A]\big)_{i \in F}.
+\]
+\end{proof}
+
+\noindent Together, $h_A = 0$, $h_R = \infty$ and
+$h_F = (I - Q_F)^{-1}\mathbf{1}$ give the expected hitting times of every
+state, which is the minimal non-negative solution of \eqref{eq:system}.
+
+\section{From steps to energy}\label{sec:energy}
+
+The agent pays for what it does, not for time as such. A \code{PowerConfig}
+sets three costs: $p_\text{tick}$ every tick, plus $p_\text{move}$ for a forward
+move or $p_\text{turn}$ for a $90^\circ$ turn (defaults $0.1$, $1$ and $0.5$).
+So a forward move costs $p_\text{tick} + p_\text{move}$, a turn
+$p_\text{tick} + p_\text{turn}$ and waiting $p_\text{tick}$. The checker charges
+the reference walker the same way, with the agent's own costs, and compares the
+power the agent has used with the walker's \emph{expected energy}.
+
+\paragraph{The walker's heading.} Turns depend on which way the walker faces,
+which the chain does not track. So the code \emph{lifts} the chain to pairs
+$(s, d)$ of a state and a heading $d \in \{N, E, S, W\}$, $4n$ states in all.
+The probabilities stay those of $P$; the heading only changes the cost:
+\begin{itemize}
+  \item A step from $s$ to a neighbour $t$ in direction $e$ goes from $(s, d)$
+  to $(t, e)$ with probability $P_{st}$. The walker turns to face $e$, which
+  takes $\rho(d, e) \in \{0, 1, 2\}$ turns (2 for an about-turn), then makes
+  $\kappa$ forward moves:
+  \[
+    w(d, e) = \rho(d, e)\,(p_\text{tick} + p_\text{turn}) + \kappa\,(p_\text{tick} + p_\text{move}).
+  \]
+  \item Staying put goes from $(s, d)$ to $(s, d)$ with probability $P_{ss}$ and
+  waits $\kappa$ ticks: $w_\text{stay} = \kappa\, p_\text{tick}$.
+\end{itemize}
+The direction $e$ of a step comes from the states' coordinates (positions for
+single positions, tile indices for tiles); one step changes either $x$ or $y$,
+never both. The expected cost of the next step from $(s, d)$ is
+\[
+  c_{(s,d)} = P_{ss}\, w_\text{stay} + \sum_{t \ne s} P_{st}\, w\big(d, e(s, t)\big).
+\]
+
+\paragraph{The equations.} Let $\varphi_{(s,d)}$ be the expected total power
+spent before first reaching $A$ from $(s, d)$. First-step analysis, exactly as
+in Section~\ref{sec:equations}, gives
+\begin{equation}\label{eq:energy}
+  \varphi_{(s,d)} =
+  \begin{cases}
+    0, & s \in A,\\[2pt]
+    c_{(s,d)} + \displaystyle\sum_{(t,e)} \tilde P_{(s,d),(t,e)}\, \varphi_{(t,e)}, & s \notin A,
+  \end{cases}
+\end{equation}
+where $\tilde P$ is the lifted transition matrix. This is \eqref{eq:system} with
+the $1$ replaced by $c$, and $\varphi$ is again its minimal non-negative
+solution (the costs are non-negative). Nothing in Section~\ref{sec:minimal}
+changes:
+\begin{itemize}
+  \item Stage 1 is the same. A lifted state can reach exactly what its state
+  can (every heading can take every step), so $\varphi_{(s,d)} = \infty$ exactly
+  when $h_s = \infty$.
+  \item Stage 2 solves $(I - \tilde Q_F)\,\varphi_F = c_F$. The proof that
+  $I - \tilde Q_F$ is invertible only used $\tilde Q_F^{\,t} \to 0$, and
+  $\sum_t \tilde Q_F^{\,t} c_F$ is the expected cost summed over the steps before
+  $A$ is reached, which is $\varphi_F$.
+\end{itemize}
+\code{expected\_hitting\_times(transitions, targets, costs)} solves either: with
+no \code{costs} it solves \eqref{eq:system}, with them \eqref{eq:energy}.
+With $p_\text{tick} = p_\text{turn} = 0$ and $p_\text{move} = 1$, $\varphi$ is
+$\kappa$ times the expected number of steps that move, so for a walker that
+never stays put, $\varphi_{(s,d)} = \kappa h_s$ for every heading.
+
+\section{Worked examples}\label{sec:example}
+
+\subsection*{The corridor}
+
+The tests use a corridor 4 cells tall and 12 wide, with the goal in the last
+four columns. The body fits at $x = 0, 1, \dots, 8$, and covers a goal cell
+when $x \ge 5$, so $A = \{5, 6, 7, 8\}$. Under \code{random\_walk}, location
+$0$ always moves to $1$, and locations $1$ to $4$ move left or right with
+probability $\tfrac12$ each. Writing $h_k$ for location $k$ and $N = 5$:
+\[
+  h_0 = 1 + h_1, \qquad
+  h_k = 1 + \tfrac12 h_{k-1} + \tfrac12 h_{k+1} \ \ (1 \le k \le 4), \qquad
+  h_N = 0 .
+\]
+The solution is $h_k = N^2 - k^2$. Check the middle equation:
+\[
+  1 + \tfrac12\big(N^2 - (k-1)^2\big) + \tfrac12\big(N^2 - (k+1)^2\big)
+  = 1 + N^2 - k^2 - 1 = N^2 - k^2 ,
+\]
+and the left end: $1 + h_1 = 1 + 24 = 25 = h_0$. So
+\[
+\begin{array}{c|ccccccccc}
+  x   & 0 & 1 & 2 & 3 & 4 & 5 & 6 & 7 & 8 \\ \hline
+  h_x & 25 & 24 & 21 & 16 & 9 & 0 & 0 & 0 & 0
+\end{array}
+\]
+which is exactly what \code{test\_hitting\_time\_chain\_on\_a\_corridor}
+checks. Note how quickly a random walk slows down: the expected number of
+steps grows with the \emph{square} of the distance. On the real maps, the
+random walk's expected number of steps from the spawn is about $70{,}600$ on
+\code{turns.bmp} and $1.1$ million on \code{big.bmp}; with the default costs
+its expected energy is about $121{,}000$ and $1.9$ million.
+
+\subsection*{Counting turns}
+
+Take a corridor one cell tall and three wide, a $1 \times 1$ body and the goal
+at $x = 2$, so $A = \{2\}$, and charge only turns ($p_\text{turn} = 1$, the
+other costs $0$). Under \code{random\_walk}, $0$ always moves east to $1$, and
+$1$ moves east to the goal or west to $0$ with probability $\tfrac12$ each. From
+$1$ facing east, going east needs no turn and going west needs an about-turn;
+from $0$ facing west, the only step is east, another about-turn:
+\[
+  \varphi_{(1,E)} = \tfrac12 \cdot 0 + \tfrac12\big(2 + \varphi_{(0,W)}\big), \qquad
+  \varphi_{(0,W)} = 2 + \varphi_{(1,E)} ,
+\]
+so $\varphi_{(1,E)} = \tfrac12(4 + \varphi_{(1,E)})$, giving $\varphi_{(1,E)} = 4$.
+From $0$ the first step is east whatever the heading, so
+$\varphi_{(0,E)} = 4$, $\varphi_{(0,N)} = \varphi_{(0,S)} = 5$ and
+$\varphi_{(0,W)} = 6$. \code{test\_expected\_energy\_counts\_turns} checks these.
+Where every side is open the heading matters less: at \code{turns.bmp}'s spawn
+all four neighbours are free, the next step needs one turn on average whichever
+way the walker faces, and its expected energy is the same for every heading.
+
+\section{The code}\label{sec:code}
+
+\subsection*{The parts that don't depend on the start (\code{HittingTime.load\_map})}
+
+\code{load\_map(env)} runs on the first call and after a map switch. It works
+out everything that is the same for every start: the positions and the edges
+between them, which state each position is in, the states' centres, which states
+touch the goal, the goal's centre $g$ and the adjacency matrix $E$.
+If the new map's cells are exactly the same as the last one's, it keeps
+everything, including the chains already built.
+
+\begin{lstlisting}
+fits = env.free_positions(size)              # [y, x] mask of positions
+ys, xs = np.nonzero(fits)
+# Position-level edges: one direction at a time, the positions that fit.
+for heading in (NORTH, EAST, SOUTH, WEST):
+    nx, ny = xs + dx, ys + dy                # (dx, dy) = heading.delta
+    ok = inside & fits[ny, nx]
+    rows.append(np.flatnonzero(ok)); cols.append(position[ny[ok], nx[ok]])
+if self.state_size is None:
+    state_of = np.arange(m)                  # every position is a state
+else:
+    tile = ty * tiles_across + tx            # the tile at the body's centre
+    inside = tile[rows] == tile[cols]        # edges that stay in a tile
+    _, piece = graph_components(within)      # connected pieces of tiles
+    state_of = ...                           # one state per (tile, piece)
+self.index[ys, xs] = state_of                # (x, y) -> state number
+self.centers = mean of (x + size/2, y + size/2) per state
+self.goal_states = any position in the state touches the goal   # the set A
+self.goal = (float(gx), float(gy))           # the goal's centre g
+rows, cols = state_of[rows], state_of[cols]  # E: edges between states
+self.adjacency = csr_array(..., (rows[rows != cols], cols[rows != cols]))
+\end{lstlisting}
+
+\subsection*{Building $P^{(s_0)}$ (\code{HittingTime.chain})}
+
+\code{chain(start)} takes the agent's starting position and builds the chain
+for its state the first time it is asked for, caching it in \code{self.chains}
+under the state's number, so every position in a state shares one chain. It calls
+\code{transition\_fn(adjacency, centers, start\_center, goal, goal\_states)} once,
+giving it copies so it can't change the checker's own. It checks the matrix
+that comes back: the right shape, no negative or non-finite entries, nothing off
+the edges and the diagonal, and no row summing to more than 1, reporting the
+first state that breaks a rule. Then it adds each row's leftover to the
+diagonal, $P_{ss} = M_{ss} + 1 - \sum_t M_{st}$:
+
+\begin{lstlisting}
+matrix = csr_array(out, dtype=float)
+outside = matrix - matrix.multiply(self._allowed)   # off E and the diagonal
+totals = np.asarray(matrix.sum(axis=1)).ravel()     # row sums
+stays = np.clip(1 - totals, 0.0, None)
+transitions = csr_array(matrix + diags(stays))
+built = StartChain(state, start_center, transitions,
+                   expected_hitting_times(transitions, self.goal_states))
+self.chains[state] = built
+\end{lstlisting}
+
+\subsection*{Energy (\code{heading\_chain} and \code{HittingTime.energies})}
+
+\code{energies(start, power)} lifts the start's chain with
+\code{heading\_chain}, solves \eqref{eq:energy} and caches the result with the
+chain, keyed by $(p_\text{tick}, p_\text{move}, p_\text{turn})$; it returns a
+read-only $4 \times n$ array indexed \code{[heading, state]}.
+\code{step\_directions} gives each entry of $P$ its heading $e$ ($-1$ on the
+diagonal). The lifted state $(s, d)$ is number $d\,n + s$:
+
+\begin{lstlisting}
+turn = power.per_tick + power.per_turn
+move = moves_per_step * (power.per_tick + power.per_move)
+wait = moves_per_step * power.per_tick
+for h in range(4):                       # the heading d the walker has now
+    lifted_rows.append(h * n + rows)
+    lifted_cols.append(np.where(stays, h, directions) * n + cols)
+    step = np.where(stays, wait, move + turn * _TURNS[(directions - h) % 4])
+    costs[h*n:(h+1)*n] = np.bincount(rows, weights=probs * step, minlength=n)
+lifted = csr_array((np.tile(probs, 4), (lifted_rows, lifted_cols)), shape=(4*n, 4*n))
+energies = expected_hitting_times(lifted, np.tile(goal_states, 4), costs)
+\end{lstlisting}
+
+\noindent The number of turns from $d$ to $e$ is
+$\rho(d, e) = \code{\_TURNS}[(e - d) \bmod 4]$ with
+$\code{\_TURNS} = [0, 1, 2, 1]$. To read one entry, call
+\code{expected\_energy(start, heading, power)}.
+
+\subsection*{Stage 1 (\code{expected\_hitting\_times} and \code{\_can\_reach})}
+
+\code{\_can\_reach(rows, cols, sources)} returns the states with a path along the
+edges $\code{rows[k]} \to \code{cols[k]}$ to a source. It adds an extra node with
+an edge to every source, reverses all the edges, and runs one breadth-first
+search (\code{scipy.sparse.csgraph.breadth\_first\_order}) from the extra node.
+
+\begin{lstlisting}
+graph.eliminate_zeros()                  # a zero probability isn't an edge
+rows, cols = edges.row, edges.col        # edge i -> j for P[i, j] > 0
+doomed = ~_can_reach(rows, cols, targets)                # D
+leaves = ~targets[rows]                  # drop edges out of A
+risky = _can_reach(rows[leaves], cols[leaves], doomed)  # R
+\end{lstlisting}
+
+\subsection*{Stage 2: the sparse solve}
+
+\begin{lstlisting}
+hitting = np.full(n, np.inf)             # h_R = inf
+hitting[targets] = 0.0                   # h_A = 0
+rest = ~targets & ~risky                 # F
+system = (diags(np.ones(m)) - graph[rest][:, rest]).tocsc()   # I - Q_F
+hitting[rest] = spsolve(system, np.ones(m))                   # h_F
+\end{lstlisting}
+
+\noindent \code{spsolve} is a direct sparse solver (sparse LU factorisation).
+On \code{big.bmp} building a chain takes about $0.14$\,s: about
+$15$\,ms to assemble $P$ and most of the rest for the solve. The
+largest residual $|h_i - 1 - \sum_j P_{ij} h_j|$ over the finite states is
+around $10^{-9}$, on values near $10^6$. The energy solve, four times as many
+unknowns, takes about $0.6$\,s more, with a residual around $2 \times 10^{-9}$.
+
+\subsection*{The check (\code{HittingTime.\_\_call\_\_})}
+
+The first call for an agent records the state $s_0$ it is in and the
+heading $d_0$ it faces as the start, along with the power it has used so far,
+and builds the chain for $s_0$, or reuses it if another agent started there. On
+\code{big.bmp} that first call takes about $0.75$\,s with single positions
+(chain and energies). If $u_t$ is the power the agent has used since the start
+(so $u_t = 0$ on the first call), the checker's value is
+\[
+  \text{value}_t = \max\!\Big(-1,\ 1 - \frac{u_t}{\varphi^{(s_0)}_{(r_t, d_t)}}\Big),
+\]
+so the value starts at 1, falls steadily as the agent uses power, reaches 0
+when it has used the walker's expected energy and $-1$ at twice that, and
+stays there. When the budget is $0$ the agent is on the goal (with
+\code{dynamic\_hitting\_time} the tracker is called on the tick it gets
+there), and the value is $-1$.
+
+\noindent Here $\varphi^{(s_0)}$ are the expected energies of the chain built for the
+start $s_0$, charged with the agent's current \code{power\_config} (so changing
+its costs in the settings window takes effect), and $(r_t, d_t)$ is the state
+and heading the comparison is made from:
+\begin{itemize}
+  \item with \code{dynamic\_hitting\_time=False} (the default),
+  $(r_t, d_t) = (s_0, d_0)$: the budget is fixed when the agent starts;
+  \item with \code{dynamic\_hitting\_time=True}, $r_t = X_t$ and $d_t$ are the
+  state the agent is in and the way it faces now. The budget then moves with
+  the agent: getting closer to the goal lowers it, and wandering away raises
+  it. If the agent is somewhere that is not a state (a wall stood there when
+  the states were worked out), the latest state it occupied, and the heading it
+  had there, are used.
+\end{itemize}
+If $\varphi^{(s_0)}_{(r_t, d_t)} = \infty$, for example when the map has no
+goal, the value stays at 1. The tooltip shows ``power used $u_t$ of expected
+$\varphi$''. The tracker first calls checkers after the first tick, so $s_0$ is
+where the agent is after one tick. An agent that starts where the body does not
+fit the chain's map raises an error.
+
+\paragraph{Switching maps.} The settings window switches maps by replacing the
+environment object, while moving walls and painting change it in place. So a call with a
+different environment object from the call before means the map was switched.
+The checker then works out the states again from the new map, drops the old
+chains, and starts every agent again at $u_t = 0$, with $s_0$ set to the new
+map's spawn rather than wherever the agent happens to be. Agents are matched
+with spawns in the order the checker first saw them. If an agent has no spawn,
+or its body does not fit there, it starts where it is. \code{reset()} forgets
+every agent, so the next call is treated as a first call. Its map is loaded
+again, keeping the chains if the cells are the same.
+
+\section*{Summary}
+\begin{center}
+\begin{tabular}{@{}llll@{}}
+\toprule
+Set & Meaning & $h_i$ (steps) & $\varphi_{(i,d)}$ (energy) \\
+\midrule
+$A$ & body touches a goal & $0$ & $0$ \\
+$R \supseteq D$ & may never reach $A$ & $\infty$ & $\infty$ \\
+$F$ & reaches $A$ with probability 1 & $\big[(I - Q_F)^{-1}\mathbf{1}\big]_i$ & $\big[(I - \tilde Q_F)^{-1} c_F\big]_{(i,d)}$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\end{document}
