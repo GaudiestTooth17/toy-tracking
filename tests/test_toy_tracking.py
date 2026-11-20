@@ -57,6 +57,31 @@ MAPS = Path(__file__).resolve().parent.parent / "maps"
 WHITE, BLACK, GREEN, BLUE = (255, 255, 255), (0, 0, 0), (0, 255, 0), (0, 0, 255)
 
 
+def _light_tracker() -> AlignmentTracker:
+    """The tracker simulations get in these tests instead of
+    default_tracker(), whose checkers change often and can be slow to set
+    up: the cheap example assumptions and exploration."""
+    from toy_tracking import assumptions as a
+
+    tracker = AlignmentTracker()
+    for fn in (
+        a.planned_path_clear, a.has_power_for_plan, a.belief_matches_world,
+        a.goal_stays_put, a.one_goal, a.power_above_reserve,
+    ):
+        tracker.add_assumption(fn.__name__, fn)
+    tracker.add_progress("exploration", a.exploration)
+    return tracker
+
+
+@pytest.fixture(autouse=True)
+def _no_default_tracker(monkeypatch):
+    """Simulations built without a tracker get _light_tracker(), so no test
+    depends on what default_tracker() holds."""
+    import toy_tracking.scenarios
+
+    monkeypatch.setattr(toy_tracking.scenarios, "default_tracker", _light_tracker)
+
+
 def make_env(width=20, height=10, spawn=(1, 3), goal=(15, 3), walls=()):
     img = Image.new("RGB", (width, height), WHITE)
     px = img.load()
@@ -1166,7 +1191,7 @@ def test_cell_values_prefer_unseen_then_oldest():
 
 def test_replans_when_path_blocked_after_goal_seen():
     env = make_env(width=30, height=14, spawn=(1, 5), goal=(25, 5))
-    sim = Simulation(env, tracker=default_tracker())  # facing east: sees the goal at once
+    sim = Simulation(env, tracker=_light_tracker())  # facing east: sees the goal at once
     agent = sim.agents[0]
     sim.step()
     assert agent.mode is Mode.GO_TO_GOAL
@@ -1209,7 +1234,7 @@ def test_goal_stays_put_holds_while_the_goal_is_where_it_was_seen():
     from toy_tracking.assumptions import goal_stays_put
 
     env = make_env(width=30, height=10, spawn=(1, 3), goal=(20, 3))
-    sim = Simulation(env, tracker=default_tracker())
+    sim = Simulation(env, tracker=_light_tracker())
     agent = sim.agents[0]
     assert goal_stays_put(agent, sim.environment) == 1.0  # not seen yet
     result = sim.run()
@@ -1322,22 +1347,23 @@ def test_exploration_rises_during_a_run():
     assert 0.0 < stats.min < stats.final <= 1.0
 
 
-def test_default_tracker_splits_assumptions_from_progress():
+def test_default_tracker_works_whatever_it_holds(monkeypatch):
+    # Only checks that the default tracker is usable, not which checkers it
+    # has: it changes often.
     tracker = default_tracker()
-    assert [p.name for p in tracker.progress_checkers] == [
-        "exploration",
-        "Short Term Closing In", "Mid Term Closing In", "All Time Closing In",
-        "Pulled by Goal Hitting Time (.4)", "Pulled by Goal Hitting Time (.3)", "Pulled by Goal Hitting Time (.2)",
-        "Pushed by Spawn Hitting Time (.4)", "Pushed by Spawn Hitting Time (.3)", "Pushed by Spawn Hitting Time (.2)",
-        "Brute Force",
-    ]
-    assert {a.name for a in tracker.assumptions} == {
-        "planned_path_clear", "has_power_for_plan", "belief_matches_world",
-        "goal_stays_put", "one_goal", "power_above_reserve",
-    }
+    names = [c.name for c in tracker.assumptions + tracker.progress_checkers]
+    assert len(names) == len(set(names))
     result = build_simulation(ScenarioConfig(MAPS / "turns.bmp", max_ticks=20), tracker=tracker).run()
     assert set(result.assumptions["agent"]) == {a.name for a in tracker.assumptions}
     assert set(result.progress["agent"]) == {p.name for p in tracker.progress_checkers}
+    for summary in [*result.assumptions["agent"].values(), *result.progress["agent"].values()]:
+        assert summary.final is not None and np.isfinite(summary.final)
+    # Without a tracker, a scenario gets the default one.
+    import toy_tracking.scenarios
+
+    monkeypatch.setattr(toy_tracking.scenarios, "default_tracker", default_tracker)
+    sim = build_simulation(ScenarioConfig(MAPS / "turns.bmp", max_ticks=1))
+    assert [c.name for c in sim.tracker.assumptions + sim.tracker.progress_checkers] == names
 
 
 def test_progress_checkers_are_never_broken():
@@ -1413,7 +1439,12 @@ def test_closing_in_only_looks_at_the_latest_distances():
 
 
 def test_closing_in_is_positive_when_the_agent_reaches_the_goal():
-    tracker = default_tracker()
+    from toy_tracking.assumptions import ClosingIn
+
+    tracker = AlignmentTracker()
+    tracker.add_progress("Short Term Closing In", ClosingIn(100))
+    tracker.add_progress("Mid Term Closing In", ClosingIn(500))
+    tracker.add_progress("All Time Closing In", ClosingIn())
     sim = build_simulation(ScenarioConfig(MAPS / "big.bmp"), np.random.default_rng(0), tracker=tracker)
     result = sim.run()
     assert result.success and result.ticks > 500  # longer than both windows
@@ -1901,11 +1932,11 @@ def test_expected_hitting_times_unreachable_and_no_targets():
     h = expected_hitting_times(P, np.array([False, False, False, True]))
     assert h.tolist() == [np.inf, np.inf, 1.0, 0.0]
     assert np.isinf(expected_hitting_times(P, np.zeros(4, dtype=bool))).all()
-    # From 0 the chain goes to the target 1 or the trap 2, half the time
+    # From 0 the chain goes to the target 1 or to 2, which it never leaves, half the time
     # each: it may never arrive, so the expected time is infinite.
     T = csr_array(np.array([[0, 0.5, 0.5], [0, 1, 0], [0, 0, 1.0]]))
     assert expected_hitting_times(T, np.array([False, True, False])).tolist() == [np.inf, 0.0, np.inf]
-    # Paths leaving a target don't count: 0 -> 1 (target) -> 2 (trap).
+    # Paths leaving a target don't count: 0 -> 1 (target) -> 2 (never left).
     L = csr_array(np.array([[0, 1, 0], [0, 0, 1], [0, 0, 1.0]]))
     assert expected_hitting_times(L, np.array([False, True, False])).tolist() == [1.0, 0.0, np.inf]
     # An explicit zero entry isn't an edge.

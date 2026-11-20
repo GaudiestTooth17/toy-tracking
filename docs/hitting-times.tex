@@ -211,15 +211,15 @@ rows and columns of $P$ belonging to $B$. On $B$, \eqref{eq:system} reads
 It is tempting to call a linear solver on this directly, but that goes wrong
 whenever the chain may never reach $A$.
 
-\begin{example}[A trap makes the system singular]
+\begin{example}[A state the chain never leaves makes the system singular]
 If a state $t \notin A$ has $P_{tt} = 1$ (it can never leave), its equation is
 $h_t = 1 + h_t$. No finite number satisfies this, so the only solution is
 $h_t = \infty$. In matrix form, row $t$ of $I - Q$ is all zeros, so $I - Q$ is
 singular and the solver fails.
 \end{example}
 
-\begin{example}[Removing only the traps gives a wrong finite answer]
-Take three states: from $0$ the chain moves to the target $1$ or to a trap $2$,
+\begin{example}[Removing only the states it never leaves gives a wrong finite answer]
+Take three states: from $0$ the chain moves to the target $1$ or to state $2$, which it never leaves,
 each with probability $\tfrac12$:
 \[
   P = \begin{pmatrix} 0 & \tfrac12 & \tfrac12 \\ 0 & 1 & 0 \\ 0 & 0 & 1 \end{pmatrix},
