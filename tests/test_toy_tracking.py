@@ -2441,6 +2441,84 @@ def test_brute_force_plan_sees_everything_along_a_walk():
     )
 
 
+def test_greedy_and_branch_and_bound_set_cover():
+    import itertools
+
+    from toy_tracking.set_cover import branch_and_bound_cover, greedy_cover
+
+    # Greedy takes the 6-element set first and then needs both halves; the
+    # two halves alone are the smallest cover.
+    misleading = np.zeros((3, 8), dtype=bool)
+    misleading[0, :4] = misleading[1, 4:] = True
+    misleading[2, [0, 1, 2, 4, 5, 6]] = True
+    assert greedy_cover(misleading).tolist() == [2, 0, 1]
+    result = branch_and_bound_cover(misleading)
+    assert sorted(result.chosen.tolist()) == [0, 1]
+    assert result.optimal and result.lower_bound == 2 and result.lp_bound == pytest.approx(2.0)
+    assert result.history[-1][1] == 2
+    # Started from greedy's cover it finds the same optimum, and the LP
+    # bound (2) proves it the moment the search finds a cover of 2.
+    seeded = branch_and_bound_cover(misleading, initial=greedy_cover(misleading))
+    assert sorted(seeded.chosen.tolist()) == [0, 1] and seeded.optimal
+    assert seeded.history[0] == (0.0, 3)
+    # A starting cover as small as the LP bound is proved optimal at once.
+    proved = branch_and_bound_cover(misleading, initial=[1, 0])
+    assert proved.optimal and proved.nodes == 0 and sorted(proved.chosen.tolist()) == [0, 1]
+    with pytest.raises(ValueError, match="doesn't cover"):
+        branch_and_bound_cover(misleading, initial=[0])
+    # Small random instances against trying every combination.
+    rng = np.random.default_rng(1)
+    for _ in range(60):
+        n_sets, n_elements = rng.integers(3, 10), rng.integers(3, 12)
+        sets = rng.random((n_sets, n_elements)) < 0.3
+        sets[rng.integers(0, n_sets, n_elements), np.arange(n_elements)] = True
+        smallest = next(
+            k for k in range(1, n_sets + 1)
+            if any(sets[list(c)].any(axis=0).all() for c in itertools.combinations(range(n_sets), k))
+        )
+        result = branch_and_bound_cover(sets)
+        assert result.optimal and len(result.chosen) == smallest == result.lower_bound
+        seeded = branch_and_bound_cover(sets, initial=greedy_cover(sets))
+        assert seeded.optimal and len(seeded.chosen) == smallest
+        assert sets[result.chosen].any(axis=0).all() and sets[greedy_cover(sets)].any(axis=0).all()
+    with pytest.raises(ValueError, match="isn't covered"):
+        branch_and_bound_cover(np.array([[True, False]]))
+
+
+def test_branch_and_bound_set_cover_stops_at_the_time_limit():
+    from toy_tracking.set_cover import branch_and_bound_cover
+
+    rng = np.random.default_rng(0)
+    sets = rng.random((300, 200)) < 0.05
+    sets[rng.integers(0, 300, 200), np.arange(200)] = True
+    result = branch_and_bound_cover(sets, time_limit=0.5)
+    assert result.seconds < 2.0
+    if not result.optimal:
+        assert result.lower_bound <= len(result.chosen) or len(result.chosen) == 0
+    if len(result.chosen):
+        assert sets[result.chosen].any(axis=0).all()
+
+
+def test_brute_force_plan_with_branch_and_bound():
+    env = _brute_force_map()
+    vision = VisionConfig(fov_degrees=60, max_range=6)
+    greedy = brute_force_plan(env, (0, 0), Heading.SOUTH, vision, size=2)
+    exact = brute_force_plan(env, (0, 0), Heading.SOUTH, vision, size=2, cover="branch_and_bound", time_limit=1)
+    assert greedy.cover_result is None and exact.cover_result is not None
+    assert exact.cells == greedy.cells
+    seen = {(x, y) for y in range(2) for x in range(2)}
+    for (x, y), directions in exact.viewpoints:
+        for d in directions:
+            seen.update(visible_cells(env.grid, x, y, d, 2, vision))
+    assert len(seen) == exact.cells  # still sees everything
+    looks = sum(len(d) for _, d in exact.viewpoints)
+    assert looks == len(exact.cover_result.chosen) >= exact.cover_result.lower_bound
+    if exact.cover_result.optimal:
+        assert looks <= sum(len(d) for _, d in greedy.viewpoints)
+    with pytest.raises(ValueError, match="cover must be"):
+        brute_force_plan(env, (0, 0), cover="exact", size=2)
+
+
 def test_brute_force_checker():
     env = make_env(width=20, height=10, spawn=(1, 3), goal=(15, 3))
     agent = Simulation(env).agents[0]

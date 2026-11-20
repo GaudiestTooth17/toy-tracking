@@ -57,6 +57,49 @@ Earlier (step/tick-based) numbers, for reference: random walk 1,110,957 / 203,44
 - The walking-distance walker gives a tight number, close to the shortest route, but it uses the true map (where the walls are and where the goal is). An agent that has to explore doesn't have that, so it isn't a fair bound for the explorer. It's closer to what a well-informed agent would use, though the bias leaves room for mistakes: with 1 : 0.3 the explorer beats it on both maps (1,252 vs 1,573; 208 vs 781), and with 1 : 0.1 it beats it on turns.bmp (208 vs 376) but not on big.bmp (1,252 vs 805).
 - So the useful bound sits somewhere between a random walk (too loose) and a walker that knows the map (not fair). Open question: what reference walker uses only what the agent could know?
 
+# Brute Force as an Upper Bound (2026-11-20)
+## The idea
+The BruteForce progress checker compares the agent's power use with the power a brute-force search would take to see every cell of the map that can be seen, using the agent's field of view and range with a perfect sensor. Like HittingTime, its value is max(-1, 1 - used / expected): 1 at the start, 0 when the agent has used as much power as the brute-force plan, -1 at twice that. Unlike the walking-distance walker, it doesn't use where the goal is, since a brute-force search just looks everywhere.
+
+## How it's computed (`brute_force_plan`)
+1. What to see: every cell some look (a reachable body position plus a direction) can see, walls included. The cells under the body at the start count as already seen.
+2. Where to look from: a greedy set cover. It keeps taking the look that sees the most unseen cells until nothing seeable is left. For speed it first uses positions one body width apart, then any position near what's left.
+3. How to get there: a Hamiltonian walk. The shortest-path tree from the start is cut down to the branches leading to viewpoints and walked depth first. The deepest branch goes last, and the walk ends there without coming back.
+4. What it costs: moves, turns (to face each step; 2 for going back the way it came) and an extra tick for each look beyond the first at a viewpoint, charged with the agent's PowerConfig. About 1.5 s to plan on big.bmp with a 30° field of view and range 30, and about 4 s with straight beams of unlimited range.
+
+## It's a very loose upper bound
+Power from the spawn (default costs: 0.1 per tick, 1 per move, 0.5 per turn), stale time 1000, 30° field of view, range 30:
+
+| Map | Brute-force plan | What the explorer used | Ratio |
+|---|---|---|---|
+| big.bmp | 13,075 (344 looks, 11,208 moves) | 1,252 | about 10x |
+| turns.bmp | 646 (42 looks) | 208 | about 3x |
+
+On big.bmp that's tighter than the random walk on 16x16 tiles (29,943, about 24x), but still far too loose to be a useful progress check: the agent would have to waste about ten times its real need before the value even reaches 0. Some of the looseness is built into the idea and some comes from the approximations:
+- It sees everything, while the explorer stops once it finds the goal.
+- Neither the cover nor the walk is optimal. Choosing the fewest looks (set cover) and the shortest walk through them are both NP-hard, so both are approximations.
+- Like the walking-distance walker, it uses the true map to choose looks and routes, which a real brute-force searcher wouldn't have. That makes it optimistic in one way while the approximations make it pessimistic in others.
+
+## Tightening it is very expensive
+I tried finding the smallest set of looks exactly instead of greedily (2026-11-20). The set cover instances are large: about 133,000 looks and 40,000 cells on big.bmp (19 to 28 million look-cell pairs), and 6,432 looks and 2,662 cells on turns.bmp.
+
+| Case | Current cover | Plain greedy, full matrix | Own branch and bound, seeded with greedy (30 s) | HiGHS MIP (scipy.optimize.milp) | Proven lower bound |
+|---|---|---|---|---|---|
+| turns.bmp, straight beams | 120 looks | 111 | 111, proved optimal at once (LP bound = 111) | - | 111 |
+| turns.bmp, 30° / 30 | 42 | 39 | 39, not proved | 31 after 5 min, not proved | 23 |
+| big.bmp, straight beams | 634 | 435 | 435, not proved | 370 after 10 min, not proved | 345 (LP 344.2) |
+| big.bmp, 30° / 30 | 344 | 311 | 311, not proved | ran out of memory (6 GB) | 129 (combinatorial only) |
+
+- Proving the optimum is out of reach. My own branch and bound only proved one case, the one where greedy happened to match the LP lower bound. On big.bmp each search node took about 25 ms, and its cheap lower bounds (67 and 129) were far below HiGHS's LP bound of 344. HiGHS managed 133 nodes in 10 minutes on big.bmp and was still 6.8% from proving anything. On big.bmp with the 30°/30 vision it needed more than the machine's 6 GB of RAM.
+- Just building the full look-cell matrix takes 4 to 7 s on big.bmp, longer than the whole current plan.
+- Even the best covers found only cut the number of looks by about 15 to 25%, and fewer looks doesn't mean less power. The power also depends on how spread out the viewpoints are. With straight beams, greedy's cover lowered the plan's power (391 vs 591 on turns.bmp, 13,035 vs 14,056 on big.bmp). With the 30°/30 vision it raised it (719 vs 646, 15,670 vs 13,075). An optimal cover of looks wouldn't come close to closing a 10x gap.
+- To really tighten the bound, the objective would have to count viewpoints and walking (closer to a covering tour problem), which is harder still.
+
+## Takeaways
+- Brute force is a fair but very loose upper bound: about 10x on big.bmp and 3x on turns.bmp.
+- The cheap greedy plan is the right trade-off for a progress checker. Exact or near-exact covers cost minutes and gigabytes and barely move the bound.
+- Faster or stronger solvers exist outside the current dependencies (OR-Tools CP-SAT, SCIP, highspy, and commercial Gurobi, CPLEX and Xpress), but the hard part is proving lower bounds, and even an optimal cover leaves most of the gap.
+
 # Modeling Ideas
 - Can I think of the agent as a Markov Process? Yes, see TODO section.
 

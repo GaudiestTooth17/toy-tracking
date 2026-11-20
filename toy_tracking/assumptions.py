@@ -29,6 +29,7 @@ from scipy.sparse.linalg import spsolve
 
 from .agent import Agent, Heading, PowerConfig
 from .environment import AGENT_SIZE, Cell, Environment, connected_components
+from .set_cover import CoverResult, branch_and_bound_cover, greedy_cover
 from .vision import VisionConfig, _PaddedGrids, ray_length, stencils, visible_cells
 
 CheckerFn = Callable[[Agent, Environment], float]
@@ -1125,6 +1126,9 @@ class BruteForcePlan:
     #: How many cells the plan sees (every cell that can be seen from where
     #: the body can get to, plus those under it at the start).
     cells: int
+    #: With ``cover="branch_and_bound"``, what the search found (see
+    #: :func:`toy_tracking.set_cover.branch_and_bound_cover`).
+    cover_result: CoverResult | None = field(default=None, compare=False)
 
     def power(self, power: PowerConfig | None = None) -> float:
         """What the plan costs, charged like the agent's actions."""
@@ -1147,6 +1151,8 @@ def brute_force_plan(
     heading: Heading | int = Heading.EAST,
     vision: VisionConfig | None = None,
     size: int = AGENT_SIZE,
+    cover: str = "greedy",
+    time_limit: float = 30.0,
 ) -> BruteForcePlan:
     """A plan for a body starting at position ``start`` facing ``heading``
     to see every cell of ``env`` it can, with ``vision`` and a perfect
@@ -1172,7 +1178,17 @@ def brute_force_plan(
     Neither the set cover nor the walk is the shortest possible (both are
     hard problems), so this is a generous estimate of what seeing
     everything takes. About 2 s on ``big.bmp`` with single positions.
+
+    With ``cover="branch_and_bound"`` step 2 instead looks for the fewest
+    looks that see everything, over every look from every reachable
+    position, with :func:`toy_tracking.set_cover.branch_and_bound_cover`,
+    starting from the greedy cover of the same looks
+    (:func:`toy_tracking.set_cover.greedy_cover`) and stopping after ``time_limit`` seconds with the best found (kept in the
+    plan's ``cover_result``). Fewest looks isn't the same as least power,
+    since the walk between them also counts.
     """
+    if cover not in ("greedy", "branch_and_bound"):
+        raise ValueError(f"cover must be 'greedy' or 'branch_and_bound', not {cover!r}")
     vision = vision or VisionConfig()
     grid = env.grid
     h, w = grid.shape
@@ -1215,7 +1231,7 @@ def brute_force_plan(
     seeable[sy : sy + size, sx : sx + size] = True
     chosen: dict[int, list[int]] = {}
 
-    def cover(candidates: np.ndarray) -> None:
+    def greedy_phase(candidates: np.ndarray) -> None:
         """Greedily take looks from the positions ``px[candidates]``,
         ``py[candidates]`` (look k is direction k // n from candidate
         k % n) while one sees an unseen cell. ``gain`` holds each look's
@@ -1261,10 +1277,15 @@ def brute_force_plan(
             gain[best] = 0.0
             exact[best] = True
 
+    cover_result = None
+    if cover == "branch_and_bound":
+        cover_result = _branch_and_bound_looks(grids, px, py, order, (sx, sy), size, time_limit, chosen, seeable)
+        unseen[:] = 0.0  # nothing left for the phases below
     # Phase A: looks from a lattice of positions a body width apart, which
     # covers nearly everything at a sixteenth of the candidates.
     lattice = ((px - sx) % size == 0) & ((py - sy) % size == 0)
-    cover(np.flatnonzero(lattice))
+    if cover == "greedy":
+        greedy_phase(np.flatnonzero(lattice))
     # Phase B: whatever is left that some look might see, with looks from
     # every position near enough to see it. A ray stops at the first wall,
     # so only open cells and cells next to them can be seen at all.
@@ -1282,7 +1303,7 @@ def brute_force_plan(
         span = size + 2 * reach
         integral = np.pad(padded.astype(np.int32).cumsum(0).cumsum(1), ((1, 0), (1, 0)))
         window = integral[span:, span:] - integral[:-span, span:] - integral[span:, :-span] + integral[:-span, :-span]
-        cover(np.flatnonzero(window[py, px] > 0))
+        greedy_phase(np.flatnonzero(window[py, px] > 0))
     cells = int(seeable.sum())
 
     # The walk: the tree cut down to the viewpoints' branches, depth first,
@@ -1336,7 +1357,48 @@ def brute_force_plan(
     seen_order = list(dict.fromkeys(v for v in walk if v in chosen))
     waits = sum(len(chosen[v]) - (0 if v == root else 1) for v in seen_order)
     viewpoints = tuple(((int(xs[v]), int(ys[v])), tuple(sorted(chosen[v]))) for v in seen_order)
-    return BruteForcePlan(viewpoints, path, len(steps), turns, waits, cells)
+    return BruteForcePlan(viewpoints, path, len(steps), turns, waits, cells, cover_result)
+
+
+def _branch_and_bound_looks(
+    grids: _PaddedGrids,
+    px: np.ndarray,
+    py: np.ndarray,
+    order: np.ndarray,
+    start: tuple[int, int],
+    size: int,
+    time_limit: float,
+    chosen: dict[int, list[int]],
+    seeable: np.ndarray,
+) -> CoverResult:
+    """Step 2 of :func:`brute_force_plan` by branch and bound: the set
+    cover of the seeable cells (less those under the body at the start)
+    with every look from every reachable position ``px``, ``py`` (look
+    ``d * n + i`` is direction ``d`` from position ``i``). Fills in
+    ``chosen`` (by position number, ``order[i]``) and ``seeable``."""
+    n = len(px)
+    h, w = grids.shape
+    looks, cells = [], []
+    for d in range(4):
+        poses, flat = grids.visible_pairs(d, px, py)
+        looks.append(poses.astype(np.int64) + d * n)
+        cells.append(flat)
+    looks, cells = np.concatenate(looks), np.concatenate(cells)
+    seeable.ravel()[cells] = True
+    sx, sy = start
+    known = np.zeros((h, w), dtype=bool)
+    known[sy : sy + size, sx : sx + size] = True
+    keep = ~known.ravel()[cells]
+    looks, cells = looks[keep], cells[keep]
+    elements, column = np.unique(cells, return_inverse=True)
+    matrix = csr_array(
+        (np.ones(len(looks), dtype=np.float32), (looks, column)), shape=(4 * n, len(elements))
+    )
+    result = branch_and_bound_cover(matrix, time_limit, initial=greedy_cover(matrix))
+    for look in result.chosen:
+        d, i = divmod(int(look), n)
+        chosen.setdefault(int(order[i]), []).append(d)
+    return result
 
 
 @dataclass
