@@ -622,12 +622,11 @@ def test_slip_options_are_the_other_outcomes():
 
 def test_frames_map_cells_relative_to_the_body():
     agent = _scripted(Move.WAIT, None, Pose(3, 4, Heading.NORTH))
-    agent.believed_pose = Pose(10, 2, Heading.EAST)
-    assert agent.turn_error == 1 and agent.position_error == (7, -2)
+    agent.position_error = (7, -2)
+    assert agent.believed_pose == Pose(10, 2, Heading.NORTH) and not agent.localized
     # Straight ahead of the real body is straight ahead of the believed one.
     xs, ys = agent.to_belief(np.array([3, 6]), np.array([3, 3]))
-    assert xs.tolist() == [14, 14] and ys.tolist() == [2, 5]
-    assert agent.world_heading(Heading.EAST) is Heading.NORTH
+    assert xs.tolist() == [10, 13] and ys.tolist() == [1, 1]
     rng = np.random.default_rng(0)
     xs, ys = rng.integers(0, 30, 50), rng.integers(0, 30, 50)
     back = agent.to_world(*agent.to_belief(xs, ys))
@@ -635,18 +634,21 @@ def test_frames_map_cells_relative_to_the_body():
     assert agent.pose_to_world(agent.believed_pose) == agent.pose
 
 
-def test_slipped_moves_go_unnoticed():
+def test_slipped_moves_are_noticed():
     from toy_tracking.agent import MotionConfig
 
     env = make_env(width=40, height=20, spawn=(10, 8), goal=(34, 2))
     agent = _scripted(Move.FORWARD, MotionConfig(slip_prob=1.0), Pose(10, 8, Heading.EAST))
+    moved = []
+    agent.on_moved = lambda: moved.append(agent.pose)
     sim = Simulation(env, agents=[agent], tracker=_light_tracker(), motion_rng=np.random.default_rng(1))
     for tick in range(1, 6):
         before = agent.pose
         sim.step()
         assert agent.pose.x <= before.x and agent.pose.heading is Heading.EAST  # never forward
         assert abs(agent.pose.x - before.x) + abs(agent.pose.y - before.y) <= 1
-        assert agent.believed_pose == Pose(10 + tick, 8, Heading.EAST)  # it thinks it went forward
+        assert agent.believed_pose == agent.pose  # it knows where it went
+    assert len(moved) == 5  # and is told, so it can replan
     assert agent.stats.slips == 5 and agent.stats.moves == 5 and agent.stats.bumps == 0
     assert agent.power == pytest.approx(agent.power_config.capacity - 5 * 1.1)
 
@@ -655,12 +657,12 @@ def test_slipped_turns_and_waits():
     from toy_tracking.agent import MotionConfig
 
     env = make_env(width=40, height=20, spawn=(10, 8), goal=(34, 2))
-    for move, believed in ((Move.TURN_RIGHT, Heading.SOUTH), (Move.WAIT, Heading.EAST)):
+    for move, meant in ((Move.TURN_RIGHT, Heading.SOUTH), (Move.WAIT, Heading.EAST)):
         agent = _scripted(move, MotionConfig(slip_prob=1.0), Pose(10, 8, Heading.EAST))
         sim = Simulation(env, agents=[agent], tracker=_light_tracker(), motion_rng=np.random.default_rng(2))
         sim.step()
-        assert agent.believed_pose == Pose(10, 8, believed)
-        assert agent.pose != agent.believed_pose
+        assert agent.pose != Pose(10, 8, meant)
+        assert agent.believed_pose == agent.pose
         assert abs(agent.pose.x - 10) + abs(agent.pose.y - 8) <= 1
 
 
@@ -706,7 +708,7 @@ def test_lost_agents_see_and_feel_the_map_edge_as_a_wall():
 
     # Really against the east edge, but it believes it is in the middle.
     agent = Pusher(Pose(36, 8, Heading.EAST))
-    agent.believed_pose = Pose(20, 8, Heading.EAST)
+    agent.position_error = (-16, 0)
     seen = []
     agent.observe = lambda obs: seen.append(obs)
     sim = Simulation(env, agents=[agent], tracker=_light_tracker())
@@ -720,7 +722,7 @@ def test_lost_agents_see_and_feel_the_map_edge_as_a_wall():
 
     # An explorer marks the edge as a wall and stops planning through it.
     explorer = ExplorerAgent(Pose(36, 8, Heading.EAST), env.width, env.height)
-    explorer.believed_pose = Pose(20, 8, Heading.EAST)
+    explorer.position_error = (-16, 0)
     explorer.belief.clear(20, 0, 20, 20)  # it believes the way east is open
     sim = Simulation(env, agents=[explorer], tracker=_light_tracker())
     for _ in range(3):  # until it looks east
@@ -737,27 +739,24 @@ def test_lost_agents_see_and_feel_the_map_edge_as_a_wall():
     assert all(o.on_map(env.width, env.height).all() for o in seen)
 
 
-def test_localization_checkers():
-    from toy_tracking.assumptions import believed_heading_is_true, localization_error
+def test_localization_checker():
+    from toy_tracking.assumptions import localization_error
 
     env = make_env(width=40, height=20, spawn=(10, 8), goal=(34, 2))
     agent = _scripted(Move.WAIT, None, Pose(10, 8, Heading.EAST))
-    assert believed_heading_is_true(agent, env) == 1.0 and localization_error(agent, env) == 0.0
-    agent.believed_pose = Pose(13, 4, Heading.SOUTH)
-    assert believed_heading_is_true(agent, env) == 0.0
+    assert localization_error(agent, env) == 0.0
+    agent.position_error = (3, -4)
     assert localization_error(agent, env) == 5.0
 
     # Broken above its threshold: any error at all.
     tracker = AlignmentTracker()
     tracker.add_assumption("Localization error is 0", localization_error, threshold=0.0, broken_above=True)
-    tracker.add_assumption("Believed Heading is True", believed_heading_is_true)
-    agent.believed_pose = agent.pose
+    agent.position_error = (0, 0)
     tracker.update(1, [agent], env)
     assert not tracker.is_broken(agent.name, "Localization error is 0")
-    agent.believed_pose = Pose(11, 8, Heading.EAST)
+    agent.position_error = (1, 0)
     tracker.update(2, [agent], env)
     assert tracker.is_broken(agent.name, "Localization error is 0")
-    assert not tracker.is_broken(agent.name, "Believed Heading is True")
     summary = tracker.summaries(agent.name)[0]["Localization error is 0"]
     assert (summary.first_broken_tick, summary.broken_ticks, summary.final) == (2, 1, 1.0)
     # Kept when a tracker is made from another's checkers.
@@ -766,11 +765,12 @@ def test_localization_checkers():
 
 def test_moving_an_agent_from_outside_keeps_its_error():
     agent = _scripted(Move.WAIT, None, Pose(5, 5, Heading.NORTH))
-    agent.believed_pose = Pose(8, 5, Heading.EAST)
-    agent.move_to(Pose(5, 7, Heading.NORTH), 40, 20)  # 2 south, which it believes is west
-    assert agent.pose == Pose(5, 7, Heading.NORTH) and agent.believed_pose == Pose(6, 5, Heading.EAST)
-    agent.move_to(Pose(5, 7, Heading.NORTH), 9, 9)
-    assert agent.believed_pose == Pose(5, 5, Heading.EAST)  # kept on the map
+    agent.position_error = (3, 0)
+    agent.move_to(Pose(5, 7, Heading.NORTH), 40, 20)
+    assert agent.pose == Pose(5, 7, Heading.NORTH) and agent.believed_pose == Pose(8, 7, Heading.NORTH)
+    agent.move_to(Pose(4, 4, Heading.NORTH), 9, 9)
+    assert agent.believed_pose == Pose(5, 4, Heading.NORTH)  # kept on the map
+    assert agent.position_error == (1, 0)
 
 
 def test_motion_settings_change_mid_run_and_on_the_command_line():
@@ -2397,6 +2397,8 @@ def test_viewer_draws_a_lost_agent_in_both_frames():
         for _ in range(40):
             viewer.sim.step()
             viewer.on_draw()
+        agent.position_error = (2, -1)  # the random walk may have come back to 0
+        viewer.on_draw()
         assert not agent.localized
         assert {k.split("/")[1] for k in viewer._view_textures} == {"belief", "world"}
     finally:

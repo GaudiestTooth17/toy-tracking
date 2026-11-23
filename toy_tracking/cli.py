@@ -78,7 +78,7 @@ def _add_scenario_args(p: argparse.ArgumentParser) -> None:
         type=float,
         default=MotionConfig.slip_prob,
         help="chance that a move, turn or wait goes wrong (another direction, not at all, or "
-        "drifting), unnoticed by the agent",
+        "drifting); the agent notices",
     )
     p.add_argument(
         "--localization-failure-prob",

@@ -127,12 +127,12 @@ class MotionConfig:
       stays put; a wait drifts into one of the four neighbouring cells; a
       turn turns the other way, turns 180°, doesn't turn, or turns and also
       shifts into one of the four neighbouring cells. Each outcome is
-      equally likely. The agent doesn't notice: it believes it did what it
-      meant to, so a slip adds to its position error.
+      equally likely. The agent notices what happened (and replans), but
+      is still charged for the action it meant.
     * ``localization_failure_prob``: the chance each tick that the agent's
       believed position moves one cell further off, in a direction chosen
       uniformly at random (among those that keep its believed body on the
-      map).
+      map). The agent doesn't notice.
     """
 
     slip_prob: float = 0.0
@@ -164,11 +164,11 @@ class Agent:
 
     ``pose`` is where the agent really is, which the simulation uses;
     ``believed_pose`` is where the agent thinks it is, which it decides
-    from. They differ once its movement slips or its localization fails
-    (see :class:`MotionConfig`). Everything the agent senses reaches
-    :meth:`observe` in its believed frame (see :meth:`to_belief`), and the
-    directions in its actions are in that frame too: ``look`` and
-    ``believed_pose.heading`` are believed headings.
+    from: ``pose`` shifted by ``position_error``. The agent always knows
+    which way it faces, so only the position can be off, once its
+    localization fails (see :class:`MotionConfig`). Everything the agent
+    senses reaches :meth:`observe` in its believed frame (see
+    :meth:`to_belief`), a translation of the true one.
     """
 
     size = AGENT_SIZE
@@ -182,7 +182,8 @@ class Agent:
         motion: MotionConfig | None = None,
     ):
         self.pose = pose
-        self.believed_pose = pose
+        # Believed minus true position of the body's top-left corner.
+        self.position_error: tuple[int, int] = (0, 0)
         self.vision = vision or VisionConfig()
         self.motion = motion or MotionConfig()
         self.look = pose.heading
@@ -203,59 +204,48 @@ class Agent:
         return self.status is AgentStatus.ACTIVE
 
     @property
-    def turn_error(self) -> int:
-        """Quarter turns clockwise from the true heading to the believed one."""
-        return (self.believed_pose.heading - self.pose.heading) % 4
-
-    @property
-    def position_error(self) -> tuple[int, int]:
-        """Believed minus true position of the body's top-left corner."""
-        return self.believed_pose.x - self.pose.x, self.believed_pose.y - self.pose.y
+    def believed_pose(self) -> Pose:
+        """Where the agent thinks it is."""
+        dx, dy = self.position_error
+        p = self.pose
+        return p if (dx, dy) == (0, 0) else Pose(p.x + dx, p.y + dy, p.heading)
 
     @property
     def localized(self) -> bool:
-        """Whether the agent knows exactly where it is and which way it faces."""
-        return self.believed_pose == self.pose
+        """Whether the agent knows exactly where it is."""
+        return self.position_error == (0, 0)
 
     def to_belief(self, xs: np.ndarray, ys: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Where true cells ``(xs, ys)`` are in the agent's believed frame:
-        their place relative to its body, as it believes its body is placed
-        and turned."""
-        return _reframe(xs, ys, self.pose, self.believed_pose, self.turn_error, self.size)
+        the same place relative to its body, as it believes its body is
+        placed."""
+        dx, dy = self.position_error
+        return np.asarray(xs) + dx, np.asarray(ys) + dy
 
     def to_world(self, xs: np.ndarray, ys: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """The inverse of :meth:`to_belief`."""
-        return _reframe(xs, ys, self.believed_pose, self.pose, -self.turn_error % 4, self.size)
+        dx, dy = self.position_error
+        return np.asarray(xs) - dx, np.asarray(ys) - dy
 
     def pose_to_world(self, pose: Pose) -> Pose:
         """Where a body at ``pose`` in the believed frame really is."""
-        if self.localized:
-            return pose
-        s = self.size - 1
-        xs, ys = self.to_world(np.array([pose.x, pose.x + s]), np.array([pose.y, pose.y + s]))
-        return Pose(int(xs.min()), int(ys.min()), self.world_heading(pose.heading))
+        dx, dy = self.position_error
+        return pose if (dx, dy) == (0, 0) else Pose(pose.x - dx, pose.y - dy, pose.heading)
 
-    def world_heading(self, heading: Heading) -> Heading:
-        """The true direction of a direction in the believed frame."""
-        return Heading((heading - self.turn_error) % 4)
-
-    def believed_heading(self, heading: Heading) -> Heading:
-        """The direction in the believed frame of a true direction."""
-        return Heading((heading + self.turn_error) % 4)
+    def keep_belief_on_map(self, width: int, height: int) -> None:
+        """Shrink the position error as little as needed for the believed
+        body to fit a ``width`` by ``height`` map."""
+        b = self.believed_pose
+        c = clamp_pose(b, self.size, width, height)
+        if c is not b:
+            self.position_error = (c.x - self.pose.x, c.y - self.pose.y)
 
     def move_to(self, pose: Pose, width: int, height: int) -> None:
         """Put the agent at ``pose`` from outside (not by its own action),
-        telling it: its believed pose moves and turns the same way, so its
-        error is kept (as far as the ``width`` by ``height`` map allows)."""
-        dx, dy = pose.x - self.pose.x, pose.y - self.pose.y
-        for _ in range(self.turn_error):
-            dx, dy = -dy, dx
-        turn = (pose.heading - self.pose.heading) % 4
-        b = self.believed_pose
-        self.believed_pose = clamp_pose(
-            Pose(b.x + dx, b.y + dy, Heading((b.heading + turn) % 4)), self.size, width, height
-        )
+        telling it: its position error is kept (as far as the ``width`` by
+        ``height`` map allows)."""
         self.pose = pose
+        self.keep_belief_on_map(width, height)
         self.on_moved()
 
     @property
@@ -289,19 +279,6 @@ def clamp_pose(pose: Pose, size: int, width: int, height: int) -> Pose:
     x = min(max(pose.x, 0), width - size)
     y = min(max(pose.y, 0), height - size)
     return pose if (x, y) == (pose.x, pose.y) else Pose(x, y, pose.heading)
-
-
-def _reframe(
-    xs: np.ndarray, ys: np.ndarray, src: Pose, dst: Pose, quarter_turns: int, size: int
-) -> tuple[np.ndarray, np.ndarray]:
-    """Cells ``(xs, ys)`` relative to a body at ``src``, moved to the same
-    place relative to a body at ``dst`` turned ``quarter_turns`` clockwise
-    about its centre. Doubled coordinates keep the half-cell centre exact."""
-    dx = 2 * np.asarray(xs) - 2 * src.x - (size - 1)
-    dy = 2 * np.asarray(ys) - 2 * src.y - (size - 1)
-    for _ in range(quarter_turns):
-        dx, dy = -dy, dx  # clockwise with y pointing down
-    return (dx + 2 * dst.x + size - 1) // 2, (dy + 2 * dst.y + size - 1) // 2
 
 
 class Mode(Enum):

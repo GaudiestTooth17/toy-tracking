@@ -16,7 +16,6 @@ from .agent import (
     Move,
     Pose,
     PowerConfig,
-    clamp_pose,
 )
 import numpy as np
 
@@ -263,6 +262,7 @@ class Simulation:
         else:
             agent.stats.waits += 1
 
+        start = agent.pose
         slip = self._slip(agent, move)
         if slip is None:
             if move is Move.FORWARD:
@@ -278,8 +278,8 @@ class Simulation:
             else:
                 agent.pose = agent.pose.apply(move)
         else:
-            # The slip goes unnoticed: power is charged as for the action
-            # meant, and a blocked slip just leaves the agent where it is.
+            # Power is charged as for the action meant, and a blocked slip
+            # just leaves the agent where it is.
             agent.stats.slips += 1
             turn, shift = slip
             p = agent.pose
@@ -289,12 +289,12 @@ class Simulation:
                 if self._can_occupy(agent, target):
                     self._enter(agent, target)
 
-        # The agent believes it did what it meant to, unless it felt a bump.
-        if not bumped:
-            agent.believed_pose = clamp_pose(
-                agent.believed_pose.apply(move), agent.size, env.width, env.height
-            )
+        # The agent knows how it moved, so its believed pose follows its true
+        # one (off by its position error, kept on the map).
+        agent.keep_belief_on_map(env.width, env.height)
         self._lose_localization(agent)
+        if slip is not None and agent.pose != start.apply(move):
+            agent.on_moved()  # it noticed the slip: its plan started elsewhere
 
         if bumped:
             agent.observe(self.to_agent(agent, touch(env, agent.pose, agent.size, edge=True)))
@@ -306,7 +306,7 @@ class Simulation:
         seen = look(
             env,
             agent.pose,
-            agent.world_heading(action.look),
+            action.look,
             agent.size,
             agent.vision,
             self.sensor_rng,
@@ -359,7 +359,7 @@ class Simulation:
         ]
         if options:
             x, y = options[int(self.motion_rng.integers(len(options)))]
-            agent.believed_pose = Pose(x, y, b.heading)
+            agent.position_error = (x - agent.pose.x, y - agent.pose.y)
             agent.stats.localization_failures += 1
 
     def to_agent(self, agent: Agent, observation: Observation) -> Observation:

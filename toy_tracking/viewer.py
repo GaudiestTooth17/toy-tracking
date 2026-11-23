@@ -480,14 +480,14 @@ class SimulationViewer(arcade.Window):
     def _draw_agent(self, pane: int, agent: Agent, believed: bool = False) -> None:
         """Draw the agent, what it saw this tick and its planned path, either
         where it really is or (``believed``) where it believes it is. These
-        differ once its movement slips or its localization fails."""
+        differ once its localization fails."""
         texture = self._view_texture(agent, believed)
         if texture is not None:
             rect = arcade.LBWH(self.pane_left[pane], self.pane_bottom, self.pane_w, self.pane_h)
             arcade.draw_texture_rect(texture, rect, pixelated=True)
 
         pose = agent.believed_pose if believed else agent.pose
-        look = agent.look if believed else agent.world_heading(agent.look)
+        look = agent.look
         path = agent.planned_path
         if not believed and not agent.localized:
             path = [agent.pose_to_world(p) for p in path]
@@ -536,7 +536,7 @@ class SimulationViewer(arcade.Window):
         if obs is None or not len(obs):
             return None
         key = f"{agent.name}/{'belief' if believed else 'world'}"
-        state = (obs, agent.pose, agent.believed_pose)
+        state = (obs, agent.pose, agent.position_error)
         cached = self._view_textures.get(key)
         if cached is not None and cached[0][0] is obs and cached[0][1:] == state[1:]:
             return cached[1]

@@ -304,11 +304,6 @@ def _evaluate(checker: Assumption | Progress, agent: Agent, env: Environment) ->
 # Example checkers. Replace or extend these with your own.
 
 
-def believed_heading_is_true(agent: Agent, env: Environment) -> float:
-    """1 if the agent believes it faces the way it really does, else 0."""
-    return float(agent.believed_pose.heading == agent.pose.heading)
-
-
 def localization_error(agent: Agent, env: Environment) -> float:
     """The Euclidean norm of the agent's position error: how far, in cells,
     its believed position is from its true one. 0 when it knows where it is
@@ -1588,7 +1583,6 @@ def default_tracker() -> AlignmentTracker:
     tracker.add_assumption('goal_stays_put', goal_stays_put)
     tracker.add_assumption('one_goal', one_goal)
     tracker.add_assumption('power_above_reserve', power_above_reserve)
-    tracker.add_assumption('Believed Heading is True', believed_heading_is_true)
     tracker.add_assumption('Localization error is 0', localization_error, threshold=0.0, broken_above=True)
     tracker.add_progress('exploration', exploration)
     tracker.add_progress('Short Term Closing In', ClosingIn(100), bar=(-1.0, 1.0))
