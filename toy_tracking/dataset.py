@@ -185,11 +185,28 @@ def load_tick_log(path: str | Path) -> TickLog:
     if Path(path).suffix.lower() == ".npz":
         with np.load(path) as f:
             return TickLog([str(c) for c in f["header"]], f["data"], [str(a) for a in f["agents"]])
+    header = tick_log_header(path)
+    return TickLog(header, read_tick_csv(path, len(header)), [])
+
+
+def tick_log_header(path: str | Path) -> list[str]:
+    """The column names of a tick log CSV."""
     with open(path, newline="", encoding="utf-8") as f:
-        reader = csv.reader(f)
-        header = next(reader)
-        data = np.array([[float(v) for v in row] for row in reader], dtype=np.float64)
-    return TickLog(header, data.reshape(-1, len(header)), [])
+        return next(csv.reader(f))
+
+
+def read_tick_csv(
+    path: str | Path, n_columns: int, usecols: list[int] | None = None, dtype: Any = np.float64
+) -> np.ndarray:
+    """The rows of a tick log CSV, straight into an array (only the
+    ``usecols`` columns, if given), without a Python object per value."""
+    import warnings
+
+    width = n_columns if usecols is None else len(usecols)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)  # a log with no rows
+        data = np.loadtxt(path, delimiter=",", skiprows=1, usecols=usecols, dtype=dtype, ndmin=2)
+    return data.reshape(-1, width)
 
 
 def _flatten(config: Any, prefix: str) -> dict[str, Any]:

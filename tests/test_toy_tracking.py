@@ -1882,6 +1882,35 @@ def test_tick_log_has_a_row_per_agent_per_tick(tmp_path):
     assert first.startswith("0,1,0,")
 
 
+def test_ml_loads_tick_log_runs(tmp_path):
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from ml import load_tick_runs
+
+    config = ScenarioConfig(MAPS / "one_wall.bmp", random_walls=3, max_ticks=40)
+    data = run_batch(lambda i, rng: build_simulation(config, rng), 3, seed=2)
+    log = data.tick_log()
+    for name in ("ticks.csv", "ticks.npz"):
+        log.save(tmp_path / name)
+        header, runs = load_tick_runs(tmp_path / name)
+        assert header == log.header[1:] and len(runs) == 3
+        for run, (r, rows) in enumerate(zip(data, runs)):
+            assert np.array_equal(rows, log.data[log.column("run") == run][:, 1:], equal_nan=True)
+            assert len(rows) == r.ticks
+        assert runs[1].base is not None  # views, not copies
+
+        column = log.header[-1]
+        header, runs = load_tick_runs(tmp_path / name, ["tick", column], dtype=np.float32)
+        assert header == ["tick", column] and runs[2].dtype == np.float32
+        assert (runs[2][:, 0] == np.arange(1, data[2].ticks + 1)).all()
+        with pytest.raises(ValueError, match="nope"):
+            load_tick_runs(tmp_path / name, ["nope"])
+
+    Dataset([]).tick_log().save(tmp_path / "empty.csv")
+    assert load_tick_runs(tmp_path / "empty.csv")[1] == []
+
+
 def test_tick_log_marks_missing_values_nan(tmp_path):
     def values(category, ticks, vals):
         return TickValues(category, np.array(ticks), np.array(vals, dtype=float))
