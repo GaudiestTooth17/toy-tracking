@@ -111,6 +111,7 @@ Increasing stale time from 200 to 1000 (--stale-time 1000) made the robot explor
 python view.py --stale-time 1000 --fov 30 --view-distance 30 --sensor-malf-prob .5 --moving-walls .1 --wall-speed .1 --map maps/big.bmp
 ## Testing the Hitting Time Progress Checkers
 python view.py --stale-time 1000 --fov 30 --view-distance 30 --sensor-malf-prob .05 --map maps/big.bmp
+python view.py --stale-time 1000 --fov 30 --view-distance 30 --sensor-malf-prob .05 --moving-walls .1 --wall-speed .1 --map maps/big.bmp
 ## Other
 python view.py --capacity 5000 --stale-time 500 --fov 30 --view-distance 30 --sensor-malf-prob .003 --goal-speed .1 --moving-walls 1 --wall-speed .1 --map maps/one_wall.bmp
 
