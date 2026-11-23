@@ -121,7 +121,7 @@ class SimulationViewer(arcade.Window):
         self._acc = 0.0
         self._textures: dict[str, tuple[tuple, arcade.Texture]] = {}
         # Per agent: the observation drawn and its texture.
-        self._view_textures: dict[str, tuple[object, arcade.Texture]] = {}
+        self._view_textures: dict[str, tuple[tuple, arcade.Texture]] = {}
         self._texture_ids = itertools.count()
         self._texts: dict[str, arcade.Text] = {}
         self._brush: WallBrush | None = None
@@ -433,7 +433,9 @@ class SimulationViewer(arcade.Window):
                 max_width=self.pane_w,
             )
             for agent in sim.agents:
-                self._draw_agent(pane, agent)
+                # The belief pane shows agent0 where it believes it is.
+                believed = pane == 0 and agent is agent0 and left_env is not sim.original
+                self._draw_agent(pane, agent, believed)
         self._draw_hud()
         self._draw_tooltip()
 
@@ -475,20 +477,27 @@ class SimulationViewer(arcade.Window):
             rect.left, rect.right, rect.bottom, rect.top, MUTED, 1
         )
 
-    def _draw_agent(self, pane: int, agent: Agent) -> None:
-        texture = self._view_texture(agent)
+    def _draw_agent(self, pane: int, agent: Agent, believed: bool = False) -> None:
+        """Draw the agent, what it saw this tick and its planned path, either
+        where it really is or (``believed``) where it believes it is. These
+        differ once its movement slips or its localization fails."""
+        texture = self._view_texture(agent, believed)
         if texture is not None:
             rect = arcade.LBWH(self.pane_left[pane], self.pane_bottom, self.pane_w, self.pane_h)
             arcade.draw_texture_rect(texture, rect, pixelated=True)
 
+        pose = agent.believed_pose if believed else agent.pose
+        look = agent.look if believed else agent.world_heading(agent.look)
         path = agent.planned_path
+        if not believed and not agent.localized:
+            path = [agent.pose_to_world(p) for p in path]
         if path:
             half = agent.size / 2
-            points = [self._to_screen(pane, agent.pose.x + half, agent.pose.y + half)]
+            points = [self._to_screen(pane, pose.x + half, pose.y + half)]
             points += [self._to_screen(pane, p.x + half, p.y + half) for p in path]
             arcade.draw_line_strip(points, PATH_COLOR, max(1, self.cell / 4))
 
-        x, y = agent.pose.x, agent.pose.y
+        x, y = pose.x, pose.y
         l, t = self._to_screen(pane, x, y)
         r, b = self._to_screen(pane, x + agent.size, y + agent.size)
         arcade.draw_lrbt_rectangle_filled(l, r, b, t, AGENT_COLOR)
@@ -497,7 +506,7 @@ class SimulationViewer(arcade.Window):
         # Heading arrow from the body centre to its front edge.
         cx, cy = (l + r) / 2, (b + t) / 2
         hw = (r - l) / 2
-        dx, dy = agent.pose.heading.delta
+        dx, dy = pose.heading.delta
         dy = -dy  # screen y grows upwards
         tip = (cx + dx * hw, cy + dy * hw)
         base = (cx + dx * hw * 0.1, cy + dy * hw * 0.1)
@@ -509,28 +518,36 @@ class SimulationViewer(arcade.Window):
 
         # Look direction: a yellow bar along the body edge being looked through.
         w = max(2, self.cell / 2)
-        if agent.look is Heading.NORTH:
+        if look is Heading.NORTH:
             arcade.draw_lrbt_rectangle_filled(l, r, t - w, t, SENSOR_COLOR)
-        elif agent.look is Heading.SOUTH:
+        elif look is Heading.SOUTH:
             arcade.draw_lrbt_rectangle_filled(l, r, b, b + w, SENSOR_COLOR)
-        elif agent.look is Heading.EAST:
+        elif look is Heading.EAST:
             arcade.draw_lrbt_rectangle_filled(r - w, r, b, t, SENSOR_COLOR)
         else:
             arcade.draw_lrbt_rectangle_filled(l, l + w, b, t, SENSOR_COLOR)
 
-    def _view_texture(self, agent: Agent) -> arcade.Texture | None:
+    def _view_texture(self, agent: Agent, believed: bool = False) -> arcade.Texture | None:
         """A see-through layer over the grid marking the cells the agent saw
-        this tick. A wide field of view covers too many cells to draw one by
-        one every frame, so they are drawn once into a texture."""
+        this tick: where it believes they are if ``believed``, otherwise
+        where they really are. A wide field of view covers too many cells to
+        draw one by one every frame, so they are drawn once into a texture."""
         obs = agent.last_observation
         if obs is None or not len(obs):
             return None
-        cached = self._view_textures.get(agent.name)
-        if cached is not None and cached[0] is obs:
+        key = f"{agent.name}/{'belief' if believed else 'world'}"
+        state = (obs, agent.pose, agent.believed_pose)
+        cached = self._view_textures.get(key)
+        if cached is not None and cached[0][0] is obs and cached[0][1:] == state[1:]:
             return cached[1]
         env = self.sim.original
+        xs, ys = obs.xs, obs.ys
+        if not believed and not agent.localized:
+            xs, ys = agent.to_world(xs, ys)
+            keep = (xs >= 0) & (ys >= 0) & (xs < env.width) & (ys < env.height)
+            xs, ys = xs[keep], ys[keep]
         rgba = np.zeros((env.height, env.width, 4), np.uint8)
-        rgba[obs.ys, obs.xs] = FOV_COLOR
+        rgba[ys, xs] = FOV_COLOR
         texture = arcade.Texture(
             Image.fromarray(rgba), hash=f"view-{agent.name}-{next(self._texture_ids)}"
         )
@@ -539,7 +556,7 @@ class SimulationViewer(arcade.Window):
                 self.ctx.default_atlas.remove(cached[1])
             except Exception:
                 pass
-        self._view_textures[agent.name] = (obs, texture)
+        self._view_textures[key] = (state, texture)
         return texture
 
     def _hovered_checker(self) -> Assumption | Progress | None:
@@ -652,8 +669,9 @@ class SimulationViewer(arcade.Window):
             for a in sim.tracker.assumptions:
                 y -= LINE_H
                 h = history.get(a.name)
-                value = h.latest if h and h.latest is not None else 1.0
-                broken = value < a.threshold
+                fallback = a.threshold if a.broken_above else 1.0
+                value = h.latest if h and h.latest is not None else fallback
+                broken = a.broken(value)
                 color = BAD if broken else OK
                 suffix = (
                     f"broken at tick {h.first_broken_tick}"
@@ -661,16 +679,22 @@ class SimulationViewer(arcade.Window):
                     else ""
                 )
                 self._label(f"a-{agent.name}-{a.name}", a.name, x + CHECKER_NAME_X, y, TEXT, 10)
-                arcade.draw_lrbt_rectangle_filled(bar_x, bar_x + bar_w, y - 2, y + 10, (60, 63, 72))
                 self._bar_spots.append((bar_x, y - 4, bar_x + bar_w, y + 12, a))
-                fill = min(1.0, max(0.0, value))
-                arcade.draw_lrbt_rectangle_filled(bar_x, bar_x + bar_w * fill, y - 2, y + 10, color)
-                threshold_x = bar_x + bar_w * min(1.0, max(0.0, a.threshold))
-                arcade.draw_line(threshold_x, y - 4, threshold_x, y + 12, TEXT, 1)
+                value_x = bar_x + bar_w + 10
+                if a.broken_above:
+                    # How far off something is has no upper end, so it shows
+                    # as a number where the bar would be, red while broken.
+                    value_x = bar_x
+                else:
+                    arcade.draw_lrbt_rectangle_filled(bar_x, bar_x + bar_w, y - 2, y + 10, (60, 63, 72))
+                    fill = min(1.0, max(0.0, value))
+                    arcade.draw_lrbt_rectangle_filled(bar_x, bar_x + bar_w * fill, y - 2, y + 10, color)
+                    threshold_x = bar_x + bar_w * min(1.0, max(0.0, a.threshold))
+                    arcade.draw_line(threshold_x, y - 4, threshold_x, y + 12, TEXT, 1)
                 self._label(
                     f"v-{agent.name}-{a.name}",
                     f"{value:.5f}  {suffix}",
-                    bar_x + bar_w + 10, y, BAD if suffix else MUTED, 10,
+                    value_x, y, BAD if suffix or (a.broken_above and broken) else MUTED, 10,
                 )
             bottom = y
             y = top
@@ -807,3 +831,4 @@ def _render(
 def run_viewer(config: ScenarioConfig, seed: int | None = 0, **kwargs) -> None:
     SimulationViewer(config, seed, **kwargs)
     arcade.run()
+

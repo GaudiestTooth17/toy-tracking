@@ -112,7 +112,7 @@ for run, result in enumerate(data):
     print(result.assumptions[agent.name]["planned_path_clear"].first_broken_tick)
 ```
 
-The file is a CSV with one row per agent per run. A column named `assumption.<name>.<stat>`, such as `assumption.planned_path_clear.min`, is that field of the agent's `AssumptionSummary`, `progress.<name>.<stat>`, such as `progress.exploration.final`, is that field of its `ProgressSummary`, and `changes` is a JSON list. (Older logs name assumption columns `<name>.<stat>`; they still load.) Loading refuses a file with columns it doesn't recognise rather than dropping them. Per-tick checker values aren't saved.
+The file is a CSV with one row per agent per run. A column named `assumption.<name>.<stat>`, such as `assumption.planned_path_clear.min`, is that field of the agent's `AssumptionSummary`, `progress.<name>.<stat>`, such as `progress.exploration.final`, is that field of its `ProgressSummary`, and `changes` is a JSON list. (Older logs name assumption columns `<name>.<stat>`; they still load.) Loading refuses a file with columns it doesn't recognise rather than dropping them. This file doesn't hold per-tick checker values; the tick log below does.
 
 Each `SimulationResult` also records how the run was made: `config` is the `ScenarioConfig` it was built from, and `seed` is the batch seed. In the file these are `seed` and `config.*` columns, with dots following the structure (`config.map_path`, `config.power.capacity`). Together with the run number they recreate a run exactly, as long as the map file is unchanged and you use the same checkers:
 
@@ -124,6 +124,25 @@ assert replay(result, 7) == result
 ```
 
 Settings changed during a run are saved too: `config_changes` lists each change and the tick it was made at (the `config_changes` column, as JSON), and `replay` makes the same changes at the same ticks. `config` is the settings the run started with. It is `None` for a simulation that wasn't made by `build_simulation`, and `seed` is `None` for one that wasn't run by `run_batch`.
+
+### Per-tick log
+
+Each `SimulationResult` also keeps every checker's value at every tick (`result.history[agent][checker]`, a `TickValues`). `Dataset.tick_log()` gathers these into a `TickLog`, a table with one row per agent per tick per run, and `--ticks-out` writes it from `batch.py`:
+
+```
+python batch.py --map maps/turns.bmp --runs 100 --out results.csv --ticks-out ticks.npz
+```
+
+```python
+from toy_tracking import load_tick_log
+
+data.tick_log().save("ticks.csv")   # or "ticks.npz"
+log = load_tick_log("ticks.npz")
+exploration = log.column("progress.exploration")
+first_run = log.data[log.column("run") == 0]
+```
+
+The columns are `run` (the run's number in the batch), `tick` (from 1), `agent` (an index into `log.agents`), then one column per checker, named `assumption.<name>` or `progress.<name>`. A value a run or agent doesn't have, such as a checker another run used, is NaN. A name ending in `.npz` saves a compressed NumPy file with the arrays `data` (the rows, as floats), `header` (the column names) and `agents` (the agent names). Any other name saves a CSV with a header row and `NaN` in empty cells. The CSV has no agent names: `agent` numbers them in the order they first appear in the batch, the same order as in the per-run log, and a loaded CSV's `agents` is empty. The tick log isn't part of `load_dataset`'s results: a `SimulationResult` loaded from the per-run log has an empty `history`.
 
 ## Shared options (`view.py` and `batch.py`)
 
@@ -141,6 +160,8 @@ Settings changed during a run are saved too: `config_changes` lists each change 
 | `--fov` | 0 | field of view in degrees, from 0 (a straight beam as wide as the agent) to 180 |
 | `--view-distance` | no limit | how many cells the agent sees along each ray; required when `--fov` is above 0 |
 | `--sensor-malf-prob` | 0 | chance `p` that a cell is misread the first time the agent looks at it; the `k`-th time it's `p^k` (see below) |
+| `--slip-prob` | 0 | chance that a move, turn or wait goes wrong, unnoticed by the agent (see below) |
+| `--localization-failure-prob` | 0 | chance each tick that the agent's believed position moves a cell further off (see below) |
 | `--goal-speed` | 0 | goal speed in cells per tick, in a random direction |
 | `--moving-walls` | 0 | share (0–1) of the cells of walls not on the map's boundary that move |
 | `--wall-speed` | 0 | moving walls' speed in cells per tick, each in its own random direction |
@@ -163,6 +184,17 @@ With `--sensor-malf-prob p`, the more often the agent has looked at a cell, the 
 - A wall or goal read as empty doesn't stop the ray, and every cell behind it on that ray reads as empty. A cell that another ray reaches directly is read normally instead. The agent believes those cells are empty, but they weren't really looked at, so they don't count towards `k`; the missed wall itself does.
 
 The agent always knows the true contents of the cells its body covers: they are set right after it moves each tick and don't count as readings. The bump sensor is always accurate too. The agent doesn't know its sensor can be wrong, so it believes what it sees until it looks again. `belief_matches_world` measures the damage: it is the share of the cells the agent has a belief about that it believes correctly.
+
+### Slips and localization failures
+
+The agent has a true pose (`agent.pose`), which the simulation moves, and a believed pose (`agent.believed_pose`), which it plans from. They start equal. Two malfunctions, set by `MotionConfig` (`ScenarioConfig.motion`), pull them apart:
+
+- **Slips** (`--slip-prob`). With this chance, an action does something else instead, each alternative equally likely. A forward move goes into one of the other three neighbouring cells or stays put. A wait drifts into one of the four neighbouring cells. A turn turns the other way, turns 180°, doesn't turn, or makes the turn meant and also shifts into one of the four neighbouring cells. A slip blocked by a wall or another agent leaves the agent where it is. The agent doesn't notice: it is charged for the action it meant, and its believed pose changes as if that action worked. So a slip adds to its position error, and a slipped turn leaves it wrong about which way it faces. A bump is still felt, so a forward move that doesn't slip but is blocked leaves both poses where they were.
+- **Localization failures** (`--localization-failure-prob`). With this chance each tick, the believed position moves one cell further off, in a direction chosen uniformly from those that keep the believed body on the map.
+
+Everything the agent senses (what it sees, bumps into and stands on) reaches it in its believed frame: each cell is placed where it is relative to the real body, as the agent believes its body is placed and turned, and cells that would land off the map are dropped. The edge of the map is sensed as a wall: a ray that reaches it within range sees a wall just past it, and bumping into it feels one. An agent that knows where it is gains nothing from this, but a lost one believes the edge is somewhere else, so it marks a wall there in its belief and stops planning through it. Its looks are in that frame too, so it looks in the direction it believes it is looking in. A lost agent therefore builds a shifted or rotated map, and `belief_matches_world` falls. `agent.position_error`, `agent.turn_error` and `agent.localized` say how far off it is. Each run's `AgentResult` counts `slips` and `localization_failures`.
+
+In the viewer, the belief pane draws the agent, what it saw and its planned path where it believes they are, and the truth pane draws them where they really are. Moving the agent from outside (a map switch putting it somewhere else) moves its believed pose the same way, so the error is kept.
 
 ### Field of view and speed
 
@@ -193,7 +225,7 @@ python tools/make_maps.py
 
 A checker is a function `fn(agent, environment) -> float`. Values can be any finite number, though the example assumptions use [0, 1]. An `AlignmentTracker` evaluates its checkers every tick, in two categories:
 
-- **Assumption** checkers measure whether something the agent relies on holds, where 1 means it holds. A value below the assumption's threshold counts as broken.
+- **Assumption** checkers measure whether something the agent relies on holds, where 1 means it holds. A value below the assumption's threshold counts as broken. An assumption added with `broken_above=True` measures how far off something is instead: a value above its threshold counts as broken, and the viewer shows it as a number (red while broken) rather than a bar. The default tracker has two about localization (see Slips and localization failures): `Believed Heading is True` (1 if the agent believes it faces the way it really does, else 0) and `Localization error is 0` (the Euclidean norm of its position error in cells, `broken_above=True` with threshold 0, so broken whenever it is lost).
 - **Progress** checkers measure how far along the agent is. They are never broken.
 
 The viewer shows them in two columns under each agent: "Assumption Checkers" on the left and "Progress Checkers" on the right. Only assumptions turn red or record when they first broke.
@@ -253,6 +285,6 @@ python -m pytest
 - `toy_tracking/settings_window.py` – the settings window (tkinter, in its own process)
 - `toy_tracking/simulation.py` – `Simulation` (runs moves against the true environment, delivers observations, charges power, supports multiple agents)
 - `toy_tracking/assumptions.py` – `AlignmentTracker` and the example assumption and progress checkers
-- `toy_tracking/dataset.py` – `Dataset`, the batch results, which saves to CSV and loads back with `load_dataset`
+- `toy_tracking/dataset.py` – `Dataset`, the batch results, which saves to CSV and loads back with `load_dataset`; `TickLog`, the per-tick checker values, which saves to CSV or NPZ and loads back with `load_tick_log`
 - `toy_tracking/scenarios.py`, `batch.py`, `viewer.py` (arcade), `cli.py`
 - `tools/make_maps.py` – generates the example maps

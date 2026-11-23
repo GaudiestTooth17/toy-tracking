@@ -118,6 +118,32 @@ class PowerConfig:
         return cost
 
 
+@dataclass(frozen=True)
+class MotionConfig:
+    """How the agent's movement and sense of where it is can go wrong.
+
+    * ``slip_prob``: the chance that an action doesn't do what was meant.
+      A forward move goes into one of the other three neighbouring cells or
+      stays put; a wait drifts into one of the four neighbouring cells; a
+      turn turns the other way, turns 180°, doesn't turn, or turns and also
+      shifts into one of the four neighbouring cells. Each outcome is
+      equally likely. The agent doesn't notice: it believes it did what it
+      meant to, so a slip adds to its position error.
+    * ``localization_failure_prob``: the chance each tick that the agent's
+      believed position moves one cell further off, in a direction chosen
+      uniformly at random (among those that keep its believed body on the
+      map).
+    """
+
+    slip_prob: float = 0.0
+    localization_failure_prob: float = 0.0
+
+    def __post_init__(self):
+        for name in ("slip_prob", "localization_failure_prob"):
+            if not 0 <= getattr(self, name) <= 1:
+                raise ValueError(f"{name} must be between 0 and 1, not {getattr(self, name)}")
+
+
 @dataclass
 class AgentStats:
     ticks: int = 0
@@ -128,11 +154,22 @@ class AgentStats:
     replans: int = 0
     power_used: float = 0.0
     goal_seen_tick: int | None = None
+    slips: int = 0
+    localization_failures: int = 0
 
 
 class Agent:
     """Base agent. Subclasses implement :meth:`decide` and usually
-    :meth:`observe`."""
+    :meth:`observe`.
+
+    ``pose`` is where the agent really is, which the simulation uses;
+    ``believed_pose`` is where the agent thinks it is, which it decides
+    from. They differ once its movement slips or its localization fails
+    (see :class:`MotionConfig`). Everything the agent senses reaches
+    :meth:`observe` in its believed frame (see :meth:`to_belief`), and the
+    directions in its actions are in that frame too: ``look`` and
+    ``believed_pose.heading`` are believed headings.
+    """
 
     size = AGENT_SIZE
 
@@ -142,9 +179,12 @@ class Agent:
         power_config: PowerConfig | None = None,
         name: str = "agent",
         vision: VisionConfig | None = None,
+        motion: MotionConfig | None = None,
     ):
         self.pose = pose
+        self.believed_pose = pose
         self.vision = vision or VisionConfig()
+        self.motion = motion or MotionConfig()
         self.look = pose.heading
         self.power_config = power_config or PowerConfig()
         self.power = self.power_config.capacity
@@ -161,6 +201,62 @@ class Agent:
     @property
     def active(self) -> bool:
         return self.status is AgentStatus.ACTIVE
+
+    @property
+    def turn_error(self) -> int:
+        """Quarter turns clockwise from the true heading to the believed one."""
+        return (self.believed_pose.heading - self.pose.heading) % 4
+
+    @property
+    def position_error(self) -> tuple[int, int]:
+        """Believed minus true position of the body's top-left corner."""
+        return self.believed_pose.x - self.pose.x, self.believed_pose.y - self.pose.y
+
+    @property
+    def localized(self) -> bool:
+        """Whether the agent knows exactly where it is and which way it faces."""
+        return self.believed_pose == self.pose
+
+    def to_belief(self, xs: np.ndarray, ys: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Where true cells ``(xs, ys)`` are in the agent's believed frame:
+        their place relative to its body, as it believes its body is placed
+        and turned."""
+        return _reframe(xs, ys, self.pose, self.believed_pose, self.turn_error, self.size)
+
+    def to_world(self, xs: np.ndarray, ys: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """The inverse of :meth:`to_belief`."""
+        return _reframe(xs, ys, self.believed_pose, self.pose, -self.turn_error % 4, self.size)
+
+    def pose_to_world(self, pose: Pose) -> Pose:
+        """Where a body at ``pose`` in the believed frame really is."""
+        if self.localized:
+            return pose
+        s = self.size - 1
+        xs, ys = self.to_world(np.array([pose.x, pose.x + s]), np.array([pose.y, pose.y + s]))
+        return Pose(int(xs.min()), int(ys.min()), self.world_heading(pose.heading))
+
+    def world_heading(self, heading: Heading) -> Heading:
+        """The true direction of a direction in the believed frame."""
+        return Heading((heading - self.turn_error) % 4)
+
+    def believed_heading(self, heading: Heading) -> Heading:
+        """The direction in the believed frame of a true direction."""
+        return Heading((heading + self.turn_error) % 4)
+
+    def move_to(self, pose: Pose, width: int, height: int) -> None:
+        """Put the agent at ``pose`` from outside (not by its own action),
+        telling it: its believed pose moves and turns the same way, so its
+        error is kept (as far as the ``width`` by ``height`` map allows)."""
+        dx, dy = pose.x - self.pose.x, pose.y - self.pose.y
+        for _ in range(self.turn_error):
+            dx, dy = -dy, dx
+        turn = (pose.heading - self.pose.heading) % 4
+        b = self.believed_pose
+        self.believed_pose = clamp_pose(
+            Pose(b.x + dx, b.y + dy, Heading((b.heading + turn) % 4)), self.size, width, height
+        )
+        self.pose = pose
+        self.on_moved()
 
     @property
     def planned_path(self) -> list[Pose]:
@@ -186,6 +282,26 @@ class Agent:
     def on_moved(self) -> None:
         """Called when the simulation puts the agent somewhere new (for
         example when the map changes under it)."""
+
+
+def clamp_pose(pose: Pose, size: int, width: int, height: int) -> Pose:
+    """``pose`` moved the least needed for a ``size`` body to fit the map."""
+    x = min(max(pose.x, 0), width - size)
+    y = min(max(pose.y, 0), height - size)
+    return pose if (x, y) == (pose.x, pose.y) else Pose(x, y, pose.heading)
+
+
+def _reframe(
+    xs: np.ndarray, ys: np.ndarray, src: Pose, dst: Pose, quarter_turns: int, size: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Cells ``(xs, ys)`` relative to a body at ``src``, moved to the same
+    place relative to a body at ``dst`` turned ``quarter_turns`` clockwise
+    about its centre. Doubled coordinates keep the half-cell centre exact."""
+    dx = 2 * np.asarray(xs) - 2 * src.x - (size - 1)
+    dy = 2 * np.asarray(ys) - 2 * src.y - (size - 1)
+    for _ in range(quarter_turns):
+        dx, dy = -dy, dx  # clockwise with y pointing down
+    return (dx + 2 * dst.x + size - 1) // 2, (dy + 2 * dst.y + size - 1) // 2
 
 
 class Mode(Enum):
@@ -230,8 +346,9 @@ class ExplorerAgent(Agent):
         stale_weight: float = 0.05,
         stale_time: float = 200.0,
         vision: VisionConfig | None = None,
+        motion: MotionConfig | None = None,
     ):
-        super().__init__(pose, power_config, name, vision)
+        super().__init__(pose, power_config, name, vision, motion)
         self.belief = Environment(np.full((height, width), Cell.UNKNOWN, dtype=np.uint8))
         self.belief.clear(pose.x, pose.y, self.size, self.size)
         # Tick each cell was last observed; -1 for never.
@@ -296,7 +413,7 @@ class ExplorerAgent(Agent):
 
     # ---------------------------------------------------------------- decide
     def decide(self) -> Action:
-        p = self.pose
+        p = self.believed_pose
         # Standing somewhere is as good as observing it: it's empty (if the
         # goal were here the run would be over, so a goal believed here moved).
         self.last_seen[p.y : p.y + self.size, p.x : p.x + self.size] = self.stats.ticks
@@ -332,13 +449,13 @@ class ExplorerAgent(Agent):
         move = self.plan[0]
         if move is Move.FORWARD and self._front_unknown():
             # Never walk into the unknown: look first.
-            return Action(Move.WAIT, self.pose.heading)
+            return Action(Move.WAIT, self.believed_pose.heading)
         self.plan.popleft()
         self._path.popleft()
         return self._act(move, gains)
 
     def _act(self, move: Move, gains: np.ndarray | None) -> Action:
-        nxt = self.pose.apply(move)
+        nxt = self.believed_pose.apply(move)
         if gains is None:
             look = nxt.heading
         else:
@@ -348,7 +465,7 @@ class ExplorerAgent(Agent):
         return Action(move, look)
 
     def _front_unknown(self) -> bool:
-        x, y, w, h = front_rect(self.pose, self.size, 1)
+        x, y, w, h = front_rect(self.believed_pose, self.size, 1)
         return bool((self.belief.region(x, y, w, h) == Cell.UNKNOWN).any())
 
     def _target_exhausted(self, gains: np.ndarray) -> bool:
@@ -368,7 +485,7 @@ class ExplorerAgent(Agent):
         if (self.belief.grid == Cell.GOAL).any():
             self.mode = Mode.GO_TO_GOAL
             result = plan_path(
-                self.belief, self.pose, self.power_config, self.size, self.blocking
+                self.belief, self.believed_pose, self.power_config, self.size, self.blocking
             )
         if result is None:
             # No goal seen yet, or the belief says it can't be reached.
@@ -377,16 +494,16 @@ class ExplorerAgent(Agent):
                 gains = self.gains()
             best = gains.max(axis=0)
             result = plan_exploration(
-                self.belief, self.pose, self.power_config, best, self.size, self.cost_offset
+                self.belief, self.believed_pose, self.power_config, best, self.size, self.cost_offset
             )
             if result is not None:
-                target = result[1][-1] if result[1] else self.pose
+                target = result[1][-1] if result[1] else self.believed_pose
                 self._target_gain = float(best[target.y, target.x])
         if result is None:
             self.plan, self._path, self.target = deque(), deque(), None
         else:
             self.plan, self._path = deque(result[0]), deque(result[1])
-            self.target = result[1][-1] if result[1] else self.pose
+            self.target = result[1][-1] if result[1] else self.believed_pose
 
     def path_valid(self) -> bool:
         blocking = list(self.blocking)

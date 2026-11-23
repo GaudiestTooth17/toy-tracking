@@ -7,6 +7,7 @@ from .agent import (
     ExplorerAgent,
     Heading,
     Mode,
+    MotionConfig,
     Move,
     Pose,
     PowerConfig,
@@ -25,11 +26,11 @@ from .assumptions import (
     default_tracker,
 )
 from .batch import replay, run_batch, run_rng, summarize
-from .dataset import Dataset, load_dataset
+from .dataset import Dataset, TickLog, load_dataset, load_tick_log
 from .environment import AGENT_SIZE, Cell, Entity, Environment
 from .sensing import Observation, look, touch
 from .scenarios import ScenarioConfig, block_planned_path, build_simulation, random_walls
-from .simulation import AgentResult, Simulation, SimulationResult, default_agents
+from .simulation import AgentResult, Simulation, SimulationResult, TickValues, default_agents
 from .vision import GainTracker, VisionConfig
 
 __all__ = [
@@ -51,6 +52,7 @@ __all__ = [
     "HittingTime",
     "Heading",
     "Mode",
+    "MotionConfig",
     "Move",
     "Observation",
     "Pose",
@@ -60,12 +62,15 @@ __all__ = [
     "ScenarioConfig",
     "Simulation",
     "SimulationResult",
+    "TickLog",
+    "TickValues",
     "VisionConfig",
     "block_planned_path",
     "build_simulation",
     "default_agents",
     "default_tracker",
     "load_dataset",
+    "load_tick_log",
     "look_gains",
     "plan_exploration",
     "plan_path",

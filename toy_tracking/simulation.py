@@ -6,10 +6,21 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from .agent import Action, Agent, AgentStatus, ExplorerAgent, Heading, Move, Pose, PowerConfig
+from .agent import (
+    Action,
+    Agent,
+    AgentStatus,
+    ExplorerAgent,
+    Heading,
+    MotionConfig,
+    Move,
+    Pose,
+    PowerConfig,
+    clamp_pose,
+)
 import numpy as np
 
-from .assumptions import AlignmentTracker, AssumptionSummary, ProgressSummary
+from .assumptions import AlignmentTracker, AssumptionHistory, AssumptionSummary, ProgressSummary
 from .dynamics import MovingBody
 from .environment import Cell, Environment
 from .sensing import Observation, look, touch
@@ -45,10 +56,23 @@ class AgentResult:
     replans: int
     goal_seen_tick: int | None = None
     observed_fraction: float | None = None
+    # Actions that slipped, and ticks its believed position moved further off.
+    slips: int = 0
+    localization_failures: int = 0
 
     @property
     def success(self) -> bool:
         return self.status is AgentStatus.REACHED_GOAL
+
+
+@dataclass
+class TickValues:
+    """One checker's value for one agent at each tick it was evaluated."""
+
+    #: "assumption" or "progress".
+    category: str
+    ticks: np.ndarray
+    values: np.ndarray
 
 
 @dataclass
@@ -67,6 +91,10 @@ class SimulationResult:
     config_changes: list[tuple[int, dict[str, Any]]] = field(default_factory=list)
     # progress[agent_name][checker_name]: the progress checkers.
     progress: dict[str, dict[str, ProgressSummary]] = field(default_factory=dict)
+    # history[agent_name][checker_name]: each checker's per-tick values. Only
+    # the per-tick log (Dataset.tick_log) saves these, so they're left out of
+    # comparisons: a run loaded from the per-run log still equals the original.
+    history: dict[str, dict[str, TickValues]] = field(default_factory=dict, compare=False, repr=False)
 
     @property
     def success(self) -> bool:
@@ -86,7 +114,9 @@ class Simulation:
 
     ``bodies`` are walls and goals that move (see :mod:`toy_tracking.dynamics`).
     They move at the start of each tick, before the agents act. ``sensor_rng``
-    drives sensor malfunctions, if the agents' vision has any, and
+    drives sensor malfunctions, if the agents' vision has any,
+    ``motion_rng`` slips and localization failures, if the agents' motion
+    settings have any (see :class:`~toy_tracking.agent.MotionConfig`), and
     ``settings_rng`` the random choices made when settings change mid-run.
 
     ``config`` is the current settings and :meth:`update_config` changes
@@ -104,6 +134,7 @@ class Simulation:
         bodies: list[MovingBody] | None = None,
         sensor_rng: np.random.Generator | None = None,
         settings_rng: np.random.Generator | None = None,
+        motion_rng: np.random.Generator | None = None,
     ):
         self.original = original
         self.environment = environment if environment is not None else original.copy()
@@ -119,6 +150,7 @@ class Simulation:
         self.bodies = list(bodies or [])
         self.sensor_rng = sensor_rng if sensor_rng is not None else np.random.default_rng()
         self.settings_rng = settings_rng if settings_rng is not None else np.random.default_rng()
+        self.motion_rng = motion_rng if motion_rng is not None else np.random.default_rng()
         # Wall cells painted by hand, which never start moving.
         self.painted = np.zeros(self.environment.grid.shape, bool)
         # Cells a moving wall has covered (including where it started), even
@@ -221,60 +253,144 @@ class Simulation:
         cost = cfg.action_cost(action)
         agent.stats.ticks += 1
         move = action.move
+        env = self.environment
+        bumped = False
 
         if move is Move.FORWARD:
-            target = agent.pose.apply(move)
-            if self._can_occupy(agent, target):
-                agent.pose = target
-                agent.stats.moves += 1
-                for entity in self.environment.entities_overlapping(
-                    target.x, target.y, agent.size, agent.size
-                ):
-                    entity.on_agent_enter(agent, self)
-            else:
-                # Didn't move forward, so only the tick is charged.
-                cost = cfg.per_tick
-                agent.stats.bumps += 1
-                agent.observe(touch(self.environment, agent.pose, agent.size))
-                agent.on_blocked()
+            agent.stats.moves += 1
         elif move in (Move.TURN_LEFT, Move.TURN_RIGHT):
-            agent.pose = agent.pose.apply(move)
             agent.stats.turns += 1
         else:
             agent.stats.waits += 1
+
+        slip = self._slip(agent, move)
+        if slip is None:
+            if move is Move.FORWARD:
+                target = agent.pose.apply(move)
+                if self._can_occupy(agent, target):
+                    self._enter(agent, target)
+                else:
+                    # Didn't move forward, so only the tick is charged.
+                    bumped = True
+                    cost = cfg.per_tick
+                    agent.stats.moves -= 1
+                    agent.stats.bumps += 1
+            else:
+                agent.pose = agent.pose.apply(move)
+        else:
+            # The slip goes unnoticed: power is charged as for the action
+            # meant, and a blocked slip just leaves the agent where it is.
+            agent.stats.slips += 1
+            turn, shift = slip
+            p = agent.pose
+            agent.pose = Pose(p.x, p.y, Heading((p.heading + turn) % 4))
+            if shift is not None:
+                target = Pose(p.x + shift[0], p.y + shift[1], agent.pose.heading)
+                if self._can_occupy(agent, target):
+                    self._enter(agent, target)
+
+        # The agent believes it did what it meant to, unless it felt a bump.
+        if not bumped:
+            agent.believed_pose = clamp_pose(
+                agent.believed_pose.apply(move), agent.size, env.width, env.height
+            )
+        self._lose_localization(agent)
+
+        if bumped:
+            agent.observe(self.to_agent(agent, touch(env, agent.pose, agent.size, edge=True)))
+            agent.on_blocked()
 
         # The agent always knows what is under it.
         self.sense_footprint(agent)
         agent.look = action.look
         seen = look(
-            self.environment,
+            env,
             agent.pose,
-            action.look,
+            agent.world_heading(action.look),
             agent.size,
             agent.vision,
             self.sensor_rng,
             agent.times_observed,
+            edge=True,
         )
-        # Cells believed empty past a misread wall weren't really read.
-        read = seen.read_mask
+        # Cells believed empty past a misread wall weren't really read, and
+        # the map's edge (off the map) isn't a cell.
+        read = seen.read_mask & seen.on_map(env.width, env.height)
         agent.times_observed[seen.ys[read], seen.xs[read]] += 1
-        agent.observe(seen)
+        agent.observe(self.to_agent(agent, seen))
 
         agent.power -= cost
         agent.stats.power_used += cost
 
-        if self.environment.overlaps_goal(agent.pose.x, agent.pose.y, agent.size):
+        if env.overlaps_goal(agent.pose.x, agent.pose.y, agent.size):
             agent.status = AgentStatus.REACHED_GOAL
         elif agent.power <= 0:
             agent.power = 0.0
             agent.status = AgentStatus.OUT_OF_POWER
+
+    def _enter(self, agent: Agent, target: Pose) -> None:
+        agent.pose = target
+        for entity in self.environment.entities_overlapping(target.x, target.y, agent.size, agent.size):
+            entity.on_agent_enter(agent, self)
+
+    def _slip(self, agent: Agent, move: Move) -> tuple[int, tuple[int, int] | None] | None:
+        """What happens instead of ``move`` if it slips, as ``(quarter turns
+        clockwise, (dx, dy) shift or None)``, or None if it doesn't slip.
+        Each alternative is equally likely (see
+        :class:`~toy_tracking.agent.MotionConfig`)."""
+        p = agent.motion.slip_prob
+        if p == 0 or self.motion_rng.random() >= p:
+            return None
+        options = slip_options(agent.pose.heading, move)
+        return options[int(self.motion_rng.integers(len(options)))]
+
+    def _lose_localization(self, agent: Agent) -> None:
+        """With the agent's ``localization_failure_prob``, move its believed
+        position a cell further off, in a random direction that keeps its
+        believed body on the map."""
+        p = agent.motion.localization_failure_prob
+        if p == 0 or self.motion_rng.random() >= p:
+            return
+        env, b, s = self.environment, agent.believed_pose, agent.size
+        options = [
+            (b.x + dx, b.y + dy)
+            for dx, dy in (h.delta for h in Heading)
+            if 0 <= b.x + dx <= env.width - s and 0 <= b.y + dy <= env.height - s
+        ]
+        if options:
+            x, y = options[int(self.motion_rng.integers(len(options)))]
+            agent.believed_pose = Pose(x, y, b.heading)
+            agent.stats.localization_failures += 1
+
+    def to_agent(self, agent: Agent, observation: Observation) -> Observation:
+        """``observation`` (of true cells) as the agent perceives it: moved
+        into its believed frame, without the cells that fall off the map.
+
+        The map's edge comes as cells just off the map, read as walls. An
+        agent that knows where it is drops them, as it knows where the edge
+        is; a lost one believes the edge is elsewhere, so it can land on the
+        map in its frame, where the agent sees it as a wall."""
+        env = self.environment
+        if agent.localized:
+            xs, ys = observation.xs, observation.ys
+        else:
+            xs, ys = agent.to_belief(observation.xs, observation.ys)
+        keep = (xs >= 0) & (ys >= 0) & (xs < env.width) & (ys < env.height)
+        if agent.localized and keep.all():
+            return observation
+        return Observation(
+            xs[keep].astype(np.intp),
+            ys[keep].astype(np.intp),
+            observation.values[keep],
+            None if observation.read is None else observation.read[keep],
+        )
 
     def sense_footprint(self, agent: Agent) -> None:
         """Give the agent the true contents of the cells its body covers.
         This is never wrong and doesn't count as a sensor reading."""
         s = agent.size
         cells = [(agent.pose.x + i, agent.pose.y + j) for j in range(s) for i in range(s)]
-        agent.observe(Observation.from_cells(self.environment, cells))
+        agent.observe(self.to_agent(agent, Observation.from_cells(self.environment, cells)))
 
     def _can_occupy(self, agent: Agent, pose: Pose) -> bool:
         s = agent.size
@@ -306,12 +422,25 @@ class Simulation:
                 replans=a.stats.replans,
                 goal_seen_tick=a.stats.goal_seen_tick,
                 observed_fraction=a.observed_fraction,
+                slips=a.stats.slips,
+                localization_failures=a.stats.localization_failures,
             )
             for a in self.agents
         ]
         summaries = {a.name: self.tracker.summaries(a.name) for a in self.agents}
         assumptions = {name: s[0] for name, s in summaries.items()}
         progress = {name: s[1] for name, s in summaries.items()}
+        history = {
+            a.name: {
+                name: TickValues(
+                    "assumption" if isinstance(h, AssumptionHistory) else "progress",
+                    np.array(h.ticks, dtype=np.int64),
+                    np.array(h.values, dtype=np.float64),
+                )
+                for name, h in self.tracker.history.get(a.name, {}).items()
+            }
+            for a in self.agents
+        }
         return SimulationResult(
             self.tick,
             agents,
@@ -320,7 +449,20 @@ class Simulation:
             self.initial_config,
             config_changes=list(self.config_changes),
             progress=progress,
+            history=history,
         )
+
+
+def slip_options(heading: Heading, move: Move) -> list[tuple[int, tuple[int, int] | None]]:
+    """What ``move`` can do instead when it slips, facing ``heading``, as
+    ``(quarter turns clockwise, (dx, dy) shift or None)``."""
+    shifts = [h.delta for h in Heading]
+    if move is Move.FORWARD:
+        return [(0, d) for d in shifts if d != heading.delta] + [(0, None)]
+    if move is Move.WAIT:
+        return [(0, d) for d in shifts]
+    meant = 3 if move is Move.TURN_LEFT else 1
+    return [(t, None) for t in range(4) if t != meant] + [(meant, d) for d in shifts]
 
 
 def default_agents(
@@ -330,6 +472,7 @@ def default_agents(
     stale_weight: float = 0.05,
     stale_time: float = 200.0,
     vision: VisionConfig | None = None,
+    motion: MotionConfig | None = None,
 ) -> list[Agent]:
     """One explorer per spawn. Explorers only know the grid's size."""
     if not env.spawns:
@@ -344,6 +487,7 @@ def default_agents(
             stale_weight=stale_weight,
             stale_time=stale_time,
             vision=vision,
+            motion=motion,
         )
         for i, s in enumerate(env.spawns)
     ]

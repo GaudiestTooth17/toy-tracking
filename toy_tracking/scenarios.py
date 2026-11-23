@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .agent import Heading, PowerConfig, plan_path
+from .agent import Heading, MotionConfig, PowerConfig, plan_path
 from .assumptions import AlignmentTracker, default_tracker
 from .environment import AGENT_SIZE, Cell, Environment
 from .dynamics import moving_goal, moving_walls
@@ -48,7 +48,8 @@ def block_planned_path(sim: Simulation, steps_ahead: int = 8, agent_index: int =
     If the agent's current plan is too short (e.g. it is still exploring),
     the true shortest path to the goal is blocked instead."""
     agent = sim.agents[agent_index]
-    path = agent.planned_path
+    # Where the plan really leads, if the agent is lost.
+    path = [agent.pose_to_world(p) for p in agent.planned_path]
     if len(path) <= steps_ahead:
         planned = plan_path(sim.environment, agent.pose, agent.power_config, agent.size)
         path = planned[1] if planned else []
@@ -75,6 +76,7 @@ class ScenarioConfig:
     block_at: int | None = None
     max_ticks: int = 10_000
     vision: VisionConfig = VisionConfig()
+    motion: MotionConfig = MotionConfig()
     # Cells per tick, in a random direction. 0 keeps the goal still.
     goal_speed: float = 0.0
     # Share of the cells of walls not on the map's boundary that move, and
@@ -98,9 +100,10 @@ def build_simulation(
     """Load a map and apply the configured modifications to the true world.
     Agents start knowing nothing about either."""
     rng = rng if rng is not None else np.random.default_rng()
-    # Sensor noise and mid-run setting changes get their own streams, so they
-    # don't shift the draws below.
-    sensor_rng, settings_rng = rng.spawn(2)
+    # Sensor noise, mid-run setting changes and motion malfunctions get their
+    # own streams, so they don't shift the draws below. (Spawning a third
+    # leaves the first two as they were.)
+    sensor_rng, settings_rng, motion_rng = rng.spawn(3)
     original = Environment.from_bmp(config.map_path)
     agents = default_agents(
         original,
@@ -109,6 +112,7 @@ def build_simulation(
         config.stale_weight,
         config.stale_time,
         config.vision,
+        config.motion,
     )
     sim = Simulation(
         original,
@@ -118,6 +122,7 @@ def build_simulation(
         config=config,
         sensor_rng=sensor_rng,
         settings_rng=settings_rng,
+        motion_rng=motion_rng,
     )
     for desc in random_walls(sim.environment, rng, config.random_walls):
         sim.change_log.append(f"setup: {desc}")

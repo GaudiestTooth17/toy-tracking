@@ -18,6 +18,11 @@ columns ``<name>.<stat>``; those still load as assumptions.) The rest are
 run-level values or fields of :class:`AgentResult`. Columns are matched to those dataclasses' fields, so a
 field added to any of them is saved and loaded automatically. A file with columns that match nothing is rejected rather
 than partly loaded.
+
+The per-run log leaves out each checker's value at each tick. :meth:`Dataset.
+tick_log` gathers those into a :class:`TickLog`, a table with one row per
+agent per tick per run, which saves to a CSV or an NPZ file (see
+:meth:`TickLog.save`) and loads back with :func:`load_tick_log`.
 """
 
 from __future__ import annotations
@@ -30,6 +35,8 @@ from enum import Enum
 from pathlib import Path
 from types import NoneType
 from typing import Any, get_args, get_type_hints
+
+import numpy as np
 
 from .assumptions import AssumptionSummary, ProgressSummary
 from .scenarios import ScenarioConfig
@@ -77,6 +84,112 @@ class Dataset:
             writer = csv.DictWriter(f, fieldnames=columns)
             writer.writeheader()
             writer.writerows(rows)
+
+    def tick_log(self) -> TickLog:
+        """Every checker's value for every agent at every tick of every run,
+        as a :class:`TickLog`."""
+        agents = list(dict.fromkeys(name for r in self.results for name in r.history))
+        columns = list(
+            dict.fromkeys(
+                f"{h.category}.{name}"
+                for r in self.results
+                for per in r.history.values()
+                for name, h in per.items()
+            )
+        )
+        index = {c: i for i, c in enumerate(TICK_LOG_COLUMNS + columns)}
+        blocks = []
+        for run, r in enumerate(self.results):
+            for agent, per in r.history.items():
+                ticks = np.unique(np.concatenate([h.ticks for h in per.values()] or [[]]))
+                block = np.full((len(ticks), len(index)), np.nan)
+                block[:, 0] = run
+                block[:, 1] = ticks
+                block[:, 2] = agents.index(agent)
+                for name, h in per.items():
+                    block[np.searchsorted(ticks, h.ticks), index[f"{h.category}.{name}"]] = h.values
+                blocks.append(block)
+        data = np.concatenate(blocks) if blocks else np.empty((0, len(index)))
+        return TickLog(TICK_LOG_COLUMNS + columns, data, agents)
+
+
+#: The tick log's first columns; the rest are ``<category>.<checker name>``.
+TICK_LOG_COLUMNS = ["run", "tick", "agent"]
+
+
+@dataclass(eq=False)
+class TickLog:
+    """Checker values tick by tick: ``data`` has one row per agent per tick
+    per run, and a column for each name in ``header``.
+
+    - ``run``: the run's number in the batch.
+    - ``tick``: the tick, counted from 1 (the first values are taken after
+      the first tick).
+    - ``agent``: the agent, as an index into ``agents``.
+    - ``assumption.<name>`` and ``progress.<name>``: that checker's value.
+
+    A value the run or agent doesn't have, such as a checker another run
+    used but this one didn't, is NaN.
+    """
+
+    header: list[str]
+    data: np.ndarray
+    agents: list[str]
+
+    def column(self, name: str) -> np.ndarray:
+        """The column named ``name``."""
+        return self.data[:, self.header.index(name)]
+
+    def __eq__(self, other: object) -> bool:
+        return (
+            isinstance(other, TickLog)
+            and self.header == other.header
+            and self.agents == other.agents
+            and self.data.shape == other.data.shape
+            and bool(np.array_equal(self.data, other.data, equal_nan=True))
+        )
+
+    def save(self, path: str | Path) -> None:
+        """Write to ``path``, as an NPZ file if it ends in ``.npz``, else as a
+        CSV. :func:`load_tick_log` reads either back unchanged.
+
+        - *NPZ*: arrays ``data`` (floats), ``header`` (the column names) and
+          ``agents`` (the agent names ``agent`` indexes).
+        - *CSV*: a header row, then the rows of ``data``, with ``NaN`` in
+          empty cells. Agent names aren't in the CSV; ``agent`` indexes them
+          in the order they first appear in the batch, which is also their
+          order in the per-run log.
+        """
+        if Path(path).suffix.lower() == ".npz":
+            np.savez_compressed(
+                path,
+                data=self.data,
+                header=np.array(self.header, dtype=str),
+                agents=np.array(self.agents, dtype=str),
+            )
+            return
+        whole = [i for i, c in enumerate(self.header) if c in TICK_LOG_COLUMNS]
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(self.header)
+            for row in self.data:
+                writer.writerow(
+                    "NaN" if v != v else str(int(v)) if i in whole else repr(float(v))
+                    for i, v in enumerate(row)
+                )
+
+
+def load_tick_log(path: str | Path) -> TickLog:
+    """Read a file written by :meth:`TickLog.save`. A CSV has no agent names,
+    so its ``agents`` is empty."""
+    if Path(path).suffix.lower() == ".npz":
+        with np.load(path) as f:
+            return TickLog([str(c) for c in f["header"]], f["data"], [str(a) for a in f["agents"]])
+    with open(path, newline="", encoding="utf-8") as f:
+        reader = csv.reader(f)
+        header = next(reader)
+        data = np.array([[float(v) for v in row] for row in reader], dtype=np.float64)
+    return TickLog(header, data.reshape(-1, len(header)), [])
 
 
 def _flatten(config: Any, prefix: str) -> dict[str, Any]:

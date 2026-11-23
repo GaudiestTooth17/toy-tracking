@@ -2,6 +2,7 @@
 
     python view.py maps/one_wall.bmp --block-at 10
     python batch.py maps/turns.bmp --runs 100 --random-walls 4 --out results.csv
+    python batch.py maps/turns.bmp --runs 100 --ticks-out ticks.npz
 """
 
 from __future__ import annotations
@@ -10,7 +11,7 @@ import argparse
 
 import numpy as np
 
-from .agent import Heading, PowerConfig
+from .agent import Heading, MotionConfig, PowerConfig
 from .batch import run_batch, summarize
 from .scenarios import ScenarioConfig, build_simulation
 from .vision import VisionConfig
@@ -73,6 +74,20 @@ def _add_scenario_args(p: argparse.ArgumentParser) -> None:
         "time the agent looks at it; the k-th time it is p**k",
     )
     p.add_argument(
+        "--slip-prob",
+        type=float,
+        default=MotionConfig.slip_prob,
+        help="chance that a move, turn or wait goes wrong (another direction, not at all, or "
+        "drifting), unnoticed by the agent",
+    )
+    p.add_argument(
+        "--localization-failure-prob",
+        type=float,
+        default=MotionConfig.localization_failure_prob,
+        help="chance each tick that the agent's believed position moves a cell further off, "
+        "in a random direction",
+    )
+    p.add_argument(
         "--goal-speed", type=float, default=ScenarioConfig.goal_speed,
         help="goal speed in cells per tick, random direction"
     )
@@ -102,6 +117,7 @@ def _config(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Scenar
             block_at=args.block_at,
             max_ticks=args.max_ticks,
             vision=vision,
+            motion=MotionConfig(args.slip_prob, args.localization_failure_prob),
             goal_speed=args.goal_speed,
             moving_walls=args.moving_walls,
             wall_speed=args.wall_speed,
@@ -137,6 +153,11 @@ def batch(argv: list[str] | None = None) -> None:
     _add_scenario_args(parser)
     parser.add_argument("--runs", type=int, default=100)
     parser.add_argument("--out", default=None, help="write per-run results to CSV")
+    parser.add_argument(
+        "--ticks-out",
+        default=None,
+        help="write every checker's value at every tick to a CSV, or an NPZ file if the name ends in .npz",
+    )
     args = parser.parse_args(argv)
     config = _config(parser, args)
 
@@ -147,3 +168,6 @@ def batch(argv: list[str] | None = None) -> None:
     if args.out:
         results.save(args.out)
         print(f"wrote {args.out}")
+    if args.ticks_out:
+        results.tick_log().save(args.ticks_out)
+        print(f"wrote {args.ticks_out}")

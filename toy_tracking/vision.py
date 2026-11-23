@@ -243,11 +243,21 @@ def _build_stencil(rays: list[list[tuple[int, int]]]) -> Stencil:
 
 
 def visible_cells(
-    grid: np.ndarray, x: int, y: int, direction: int, size: int, vision: VisionConfig
+    grid: np.ndarray,
+    x: int,
+    y: int,
+    direction: int,
+    size: int,
+    vision: VisionConfig,
+    edge: bool = False,
 ) -> list[tuple[int, int]]:
     """Cells a body with top-left corner ``(x, y)`` sees looking in
     ``direction``, given which cells of ``grid`` are walls. Each cell is listed
-    once, walls included."""
+    once, walls included.
+
+    With ``edge``, a ray that reaches the edge of the grid within its range
+    also lists the first cell past the edge, off the grid: the edge is seen
+    like a wall there."""
     h, w = grid.shape
     nodes = stencils(size, vision.fov_degrees, ray_length(vision, w, h))[direction].nodes
     wall = Cell.WALL
@@ -257,6 +267,8 @@ def visible_cells(
         dx, dy, end = nodes[i]
         cx, cy = x + dx, y + dy
         if not (0 <= cx < w and 0 <= cy < h):
+            if edge:
+                seen[(cx, cy)] = None
             i = end  # rays only move away from the body, so they don't come back
             continue
         seen[(cx, cy)] = None
@@ -273,6 +285,7 @@ def perceived_cells(
     vision: VisionConfig,
     rng: np.random.Generator,
     times_read: np.ndarray | None = None,
+    edge: bool = False,
 ) -> list[tuple[int, int, int, bool]]:
     """Like :func:`visible_cells`, but through a sensor that can misread
     cells. Returns ``(x, y, value read, really read)`` for each cell, once
@@ -288,6 +301,10 @@ def perceived_cells(
     stops at a cell read as a wall. A ray that passes a real wall (read as
     empty) carries on, and the cells it reaches after that read as empty;
     a cell some other ray reaches directly is read normally instead.
+
+    ``edge`` is as for :func:`visible_cells`: the first cell past the edge
+    of the grid reads as a wall (never misread, and not counted as a
+    reading of any cell), unless the ray had already passed a real wall.
     """
     h, w = grid.shape
     nodes = stencils(size, vision.fov_degrees, ray_length(vision, w, h))[direction].nodes
@@ -305,6 +322,8 @@ def perceived_cells(
         dx, dy, end = nodes[i]
         cx, cy = x + dx, y + dy
         if not (0 <= cx < w and 0 <= cy < h):
+            if edge and not past_wall:
+                readings[(cx, cy)] = wall
             i = end
             continue
         cell = (cx, cy)

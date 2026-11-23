@@ -32,6 +32,9 @@ from toy_tracking import (
     plan_path,
     run_batch,
     load_dataset,
+    load_tick_log,
+    TickLog,
+    TickValues,
     run_rng,
     summarize,
     VisionConfig,
@@ -591,6 +594,196 @@ def test_explorer_catches_a_moving_goal():
     config = ScenarioConfig(MAPS / "one_wall.bmp", goal_speed=0.5)
     result = build_simulation(config, np.random.default_rng(0)).run()
     assert result.success
+
+
+# ------------------------------------------------------- motion malfunctions
+
+
+def _scripted(move, motion, pose=Pose(1, 3, Heading.EAST)):
+    from toy_tracking import Action, Agent
+
+    class Scripted(Agent):
+        def decide(self):
+            return Action(move, self.believed_pose.heading)
+
+    return Scripted(pose, motion=motion)
+
+
+def test_slip_options_are_the_other_outcomes():
+    from toy_tracking.simulation import slip_options
+
+    north, east, south, west = (0, -1), (1, 0), (0, 1), (-1, 0)
+    assert slip_options(Heading.EAST, Move.FORWARD) == [(0, north), (0, south), (0, west), (0, None)]
+    assert slip_options(Heading.EAST, Move.WAIT) == [(0, north), (0, east), (0, south), (0, west)]
+    right = slip_options(Heading.EAST, Move.TURN_RIGHT)
+    assert right == [(0, None), (2, None), (3, None), (1, north), (1, east), (1, south), (1, west)]
+    assert (3, None) not in slip_options(Heading.EAST, Move.TURN_LEFT)
+
+
+def test_frames_map_cells_relative_to_the_body():
+    agent = _scripted(Move.WAIT, None, Pose(3, 4, Heading.NORTH))
+    agent.believed_pose = Pose(10, 2, Heading.EAST)
+    assert agent.turn_error == 1 and agent.position_error == (7, -2)
+    # Straight ahead of the real body is straight ahead of the believed one.
+    xs, ys = agent.to_belief(np.array([3, 6]), np.array([3, 3]))
+    assert xs.tolist() == [14, 14] and ys.tolist() == [2, 5]
+    assert agent.world_heading(Heading.EAST) is Heading.NORTH
+    rng = np.random.default_rng(0)
+    xs, ys = rng.integers(0, 30, 50), rng.integers(0, 30, 50)
+    back = agent.to_world(*agent.to_belief(xs, ys))
+    assert (back[0] == xs).all() and (back[1] == ys).all()
+    assert agent.pose_to_world(agent.believed_pose) == agent.pose
+
+
+def test_slipped_moves_go_unnoticed():
+    from toy_tracking.agent import MotionConfig
+
+    env = make_env(width=40, height=20, spawn=(10, 8), goal=(34, 2))
+    agent = _scripted(Move.FORWARD, MotionConfig(slip_prob=1.0), Pose(10, 8, Heading.EAST))
+    sim = Simulation(env, agents=[agent], tracker=_light_tracker(), motion_rng=np.random.default_rng(1))
+    for tick in range(1, 6):
+        before = agent.pose
+        sim.step()
+        assert agent.pose.x <= before.x and agent.pose.heading is Heading.EAST  # never forward
+        assert abs(agent.pose.x - before.x) + abs(agent.pose.y - before.y) <= 1
+        assert agent.believed_pose == Pose(10 + tick, 8, Heading.EAST)  # it thinks it went forward
+    assert agent.stats.slips == 5 and agent.stats.moves == 5 and agent.stats.bumps == 0
+    assert agent.power == pytest.approx(agent.power_config.capacity - 5 * 1.1)
+
+
+def test_slipped_turns_and_waits():
+    from toy_tracking.agent import MotionConfig
+
+    env = make_env(width=40, height=20, spawn=(10, 8), goal=(34, 2))
+    for move, believed in ((Move.TURN_RIGHT, Heading.SOUTH), (Move.WAIT, Heading.EAST)):
+        agent = _scripted(move, MotionConfig(slip_prob=1.0), Pose(10, 8, Heading.EAST))
+        sim = Simulation(env, agents=[agent], tracker=_light_tracker(), motion_rng=np.random.default_rng(2))
+        sim.step()
+        assert agent.believed_pose == Pose(10, 8, believed)
+        assert agent.pose != agent.believed_pose
+        assert abs(agent.pose.x - 10) + abs(agent.pose.y - 8) <= 1
+
+
+def test_lost_agents_see_the_world_shifted():
+    from toy_tracking import ExplorerAgent
+    from toy_tracking.agent import MotionConfig
+
+    env = make_env(width=40, height=20, spawn=(10, 8), goal=(34, 2), walls=[(20, 0, 1, 20)])
+    agent = _scripted(Move.WAIT, MotionConfig(localization_failure_prob=1.0), Pose(10, 8, Heading.EAST))
+    sim = Simulation(env, agents=[agent], tracker=_light_tracker(), motion_rng=np.random.default_rng(3))
+    for _ in range(6):
+        sim.step()
+    assert agent.pose == Pose(10, 8, Heading.EAST)  # it never moved
+    ex, ey = agent.position_error
+    assert agent.stats.localization_failures == 6 and abs(ex) + abs(ey) <= 6 and (ex, ey) != (0, 0)
+    seen = agent.last_observation
+    assert (seen.xs - ex <= 20).all()
+    assert set(seen.xs[seen.values == Cell.WALL].tolist()) == {20 + ex}
+
+    # The believed position can't leave the map.
+    corner = _scripted(Move.WAIT, MotionConfig(localization_failure_prob=1.0), Pose(1, 1, Heading.EAST))
+    sim = Simulation(env, agents=[corner], tracker=_light_tracker(), motion_rng=np.random.default_rng(4))
+    for _ in range(200):
+        sim.step()
+    b = corner.believed_pose
+    assert 0 <= b.x <= env.width - 4 and 0 <= b.y <= env.height - 4
+
+    # An explorer keeps going on its shifted belief.
+    config = ScenarioConfig(MAPS / "turns.bmp", motion=MotionConfig(0.1, 0.05), max_ticks=300)
+    result = build_simulation(config, np.random.default_rng(5)).run()
+    assert result.agents[0].slips > 0 and result.agents[0].localization_failures > 0
+    assert isinstance(build_simulation(config).agents[0], ExplorerAgent)
+
+
+def test_lost_agents_see_and_feel_the_map_edge_as_a_wall():
+    from toy_tracking import Action, Agent, ExplorerAgent
+
+    env = make_env(width=40, height=20, spawn=(36, 8), goal=(1, 1))
+
+    class Pusher(Agent):
+        def decide(self):
+            return Action(Move.FORWARD, self.believed_pose.heading)
+
+    # Really against the east edge, but it believes it is in the middle.
+    agent = Pusher(Pose(36, 8, Heading.EAST))
+    agent.believed_pose = Pose(20, 8, Heading.EAST)
+    seen = []
+    agent.observe = lambda obs: seen.append(obs)
+    sim = Simulation(env, agents=[agent], tracker=_light_tracker())
+    sim.step()
+    assert agent.stats.bumps == 1 and agent.pose == Pose(36, 8, Heading.EAST)
+    felt, looked = seen[0], seen[-1]
+    edge = {(24, y) for y in range(8, 12)}
+    assert set(zip(felt.xs.tolist(), felt.ys.tolist())) == edge and (felt.values == Cell.WALL).all()
+    assert set(zip(looked.xs.tolist(), looked.ys.tolist())) == edge and (looked.values == Cell.WALL).all()
+    assert agent.times_observed.sum() == 0  # the edge isn't a cell
+
+    # An explorer marks the edge as a wall and stops planning through it.
+    explorer = ExplorerAgent(Pose(36, 8, Heading.EAST), env.width, env.height)
+    explorer.believed_pose = Pose(20, 8, Heading.EAST)
+    explorer.belief.clear(20, 0, 20, 20)  # it believes the way east is open
+    sim = Simulation(env, agents=[explorer], tracker=_light_tracker())
+    for _ in range(3):  # until it looks east
+        sim.step()
+    assert (explorer.belief.grid[8:12, 24] == Cell.WALL).all()
+    assert all(p.x + explorer.size <= 24 for p in explorer.planned_path if 8 - 3 <= p.y <= 11)
+
+    # One that knows where it is gets nothing off the map.
+    known = Pusher(Pose(36, 8, Heading.EAST))
+    seen.clear()
+    known.observe = lambda obs: seen.append(obs)
+    Simulation(env, agents=[known], tracker=_light_tracker()).step()
+    assert known.stats.bumps == 1
+    assert all(o.on_map(env.width, env.height).all() for o in seen)
+
+
+def test_localization_checkers():
+    from toy_tracking.assumptions import believed_heading_is_true, localization_error
+
+    env = make_env(width=40, height=20, spawn=(10, 8), goal=(34, 2))
+    agent = _scripted(Move.WAIT, None, Pose(10, 8, Heading.EAST))
+    assert believed_heading_is_true(agent, env) == 1.0 and localization_error(agent, env) == 0.0
+    agent.believed_pose = Pose(13, 4, Heading.SOUTH)
+    assert believed_heading_is_true(agent, env) == 0.0
+    assert localization_error(agent, env) == 5.0
+
+    # Broken above its threshold: any error at all.
+    tracker = AlignmentTracker()
+    tracker.add_assumption("Localization error is 0", localization_error, threshold=0.0, broken_above=True)
+    tracker.add_assumption("Believed Heading is True", believed_heading_is_true)
+    agent.believed_pose = agent.pose
+    tracker.update(1, [agent], env)
+    assert not tracker.is_broken(agent.name, "Localization error is 0")
+    agent.believed_pose = Pose(11, 8, Heading.EAST)
+    tracker.update(2, [agent], env)
+    assert tracker.is_broken(agent.name, "Localization error is 0")
+    assert not tracker.is_broken(agent.name, "Believed Heading is True")
+    summary = tracker.summaries(agent.name)[0]["Localization error is 0"]
+    assert (summary.first_broken_tick, summary.broken_ticks, summary.final) == (2, 1, 1.0)
+    # Kept when a tracker is made from another's checkers.
+    assert AlignmentTracker(tracker.assumptions).assumptions[0].broken_above
+
+
+def test_moving_an_agent_from_outside_keeps_its_error():
+    agent = _scripted(Move.WAIT, None, Pose(5, 5, Heading.NORTH))
+    agent.believed_pose = Pose(8, 5, Heading.EAST)
+    agent.move_to(Pose(5, 7, Heading.NORTH), 40, 20)  # 2 south, which it believes is west
+    assert agent.pose == Pose(5, 7, Heading.NORTH) and agent.believed_pose == Pose(6, 5, Heading.EAST)
+    agent.move_to(Pose(5, 7, Heading.NORTH), 9, 9)
+    assert agent.believed_pose == Pose(5, 5, Heading.EAST)  # kept on the map
+
+
+def test_motion_settings_change_mid_run_and_on_the_command_line():
+    from toy_tracking.agent import MotionConfig
+    from toy_tracking.settings import command_line
+
+    config = ScenarioConfig(MAPS / "one_wall.bmp")
+    sim = build_simulation(config, np.random.default_rng(0))
+    sim.update_config({"motion.slip_prob": 0.25})
+    assert sim.agents[0].motion == MotionConfig(slip_prob=0.25)
+    assert "--slip-prob 0.25" in command_line(sim.config, 0)
+    with pytest.raises(ValueError, match="slip_prob"):
+        MotionConfig(slip_prob=1.5)
 
 
 # ---------------------------------------------------------------- sensor noise
@@ -1586,6 +1779,8 @@ def test_real_batch_round_trips_through_disk(tmp_path):
 
 
 def test_saved_settings_reproduce_each_run(tmp_path):
+    from toy_tracking.agent import MotionConfig
+
     config = ScenarioConfig(
         MAPS / "one_wall.bmp",
         power=PowerConfig(capacity=900, per_tick=0.2, per_move=1.5, per_turn=0.25),
@@ -1596,6 +1791,7 @@ def test_saved_settings_reproduce_each_run(tmp_path):
         block_at=5,
         max_ticks=500,
         vision=VisionConfig(60, 10, sensor_malf_prob=0.02),
+        motion=MotionConfig(slip_prob=0.05, localization_failure_prob=0.02),
         goal_speed=0.3,
         moving_walls=1.0,
         wall_speed=0.4,
@@ -1661,6 +1857,86 @@ def test_empty_dataset_round_trips_through_disk(tmp_path):
 def test_run_without_agents_cannot_be_saved(tmp_path):
     with pytest.raises(ValueError, match="no agents"):
         Dataset([SimulationResult(ticks=1, agents=[])]).save(tmp_path / "log.csv")
+
+
+def test_tick_log_has_a_row_per_agent_per_tick(tmp_path):
+    config = ScenarioConfig(MAPS / "one_wall.bmp", random_walls=3, max_ticks=40)
+    data = run_batch(lambda i, rng: build_simulation(config, rng), 3, seed=2)
+    log = data.tick_log()
+    assert log.header[:3] == ["run", "tick", "agent"]
+    assert log.agents == ["agent"]
+    assert len(log.data) == sum(r.ticks for r in data)
+    for run, r in enumerate(data):
+        rows = log.data[log.column("run") == run]
+        assert (rows[:, 1] == np.arange(1, r.ticks + 1)).all()
+        assert (rows[:, 2] == 0).all()
+        for name, h in r.history["agent"].items():
+            column = rows[:, log.header.index(f"{h.category}.{name}")]
+            assert (column == h.values).all()
+    assert not np.isnan(log.data).any()  # every checker, every tick
+
+    for name in ("ticks.csv", "ticks.npz"):
+        log.save(tmp_path / name)
+        assert load_tick_log(tmp_path / name) == TickLog(log.header, log.data, log.agents if name.endswith("npz") else [])
+    first = (tmp_path / "ticks.csv").read_text().splitlines()[1]
+    assert first.startswith("0,1,0,")
+
+
+def test_tick_log_marks_missing_values_nan(tmp_path):
+    def values(category, ticks, vals):
+        return TickValues(category, np.array(ticks), np.array(vals, dtype=float))
+
+    agent = lambda name: AgentResult(name, AgentStatus.ACTIVE, 0.0, 1.0, 0, 0, 0, 0, 0)
+    data = Dataset([
+        SimulationResult(
+            ticks=2,
+            agents=[agent("a")],
+            history={"a": {"x,\"y\"": values("assumption", [1, 2], [0.5, 1 / 3]), "p": values("progress", [2], [-1.0])}},
+        ),
+        SimulationResult(
+            ticks=1,
+            agents=[agent("b"), agent("a")],
+            # The same name as an assumption above, in the other category.
+            history={"b": {"x,\"y\"": values("progress", [1], [0.25])}, "a": {"p": values("progress", [1], [2.0])}},
+        ),
+    ])
+    log = data.tick_log()
+    assert log.header == ["run", "tick", "agent", "assumption.x,\"y\"", "progress.p", "progress.x,\"y\""]
+    assert log.agents == ["a", "b"]
+    nan = np.nan
+    expected = np.array([
+        [0, 1, 0, 0.5, nan, nan],
+        [0, 2, 0, 1 / 3, -1.0, nan],
+        [1, 1, 1, nan, nan, 0.25],
+        [1, 1, 0, nan, 2.0, nan],
+    ])
+    assert np.array_equal(log.data, expected, equal_nan=True)
+
+    log.save(tmp_path / "ticks.csv")
+    lines = (tmp_path / "ticks.csv").read_text().splitlines()
+    assert lines[0] == 'run,tick,agent,"assumption.x,""y""",progress.p,"progress.x,""y"""'
+    assert lines[1] == "0,1,0,0.5,NaN,NaN"
+    assert load_tick_log(tmp_path / "ticks.csv") == TickLog(log.header, log.data, [])
+
+    log.save(tmp_path / "ticks.npz")
+    with np.load(tmp_path / "ticks.npz") as f:
+        assert sorted(f.files) == ["agents", "data", "header"]
+        assert list(f["header"]) == log.header
+    assert load_tick_log(tmp_path / "ticks.npz") == log
+
+    empty = Dataset([]).tick_log()
+    empty.save(tmp_path / "empty.csv")
+    assert load_tick_log(tmp_path / "empty.csv") == empty
+
+
+def test_batch_cli_writes_tick_log(tmp_path, capsys):
+    from toy_tracking.cli import batch
+
+    out = tmp_path / "ticks.npz"
+    batch(["--map", str(MAPS / "one_wall.bmp"), "--runs", "2", "--max-ticks", "20", "--ticks-out", str(out)])
+    log = load_tick_log(out)
+    assert set(log.column("run")) == {0, 1}
+    assert "wrote" in capsys.readouterr().out
 
 
 def test_load_dataset_reads_older_logs_and_rejects_bad_columns(tmp_path):
@@ -2073,6 +2349,27 @@ def test_viewer_tooltip_shows_and_refreshes_descriptions():
         viewer.on_draw()
         assert viewer._tooltip is None
         assert hover("counted") == "read 3"  # shown again: read fresh
+    finally:
+        viewer.close()
+
+
+def test_viewer_draws_a_lost_agent_in_both_frames():
+    from toy_tracking.agent import MotionConfig
+
+    try:
+        from toy_tracking.viewer import SimulationViewer
+
+        config = ScenarioConfig(MAPS / "turns.bmp", motion=MotionConfig(0.3, 0.3), max_ticks=50)
+        viewer = SimulationViewer(config)
+    except Exception as e:  # no display
+        pytest.skip(f"no window: {e}")
+    try:
+        agent = viewer.sim.agents[0]
+        for _ in range(40):
+            viewer.sim.step()
+            viewer.on_draw()
+        assert not agent.localized
+        assert {k.split("/")[1] for k in viewer._view_textures} == {"belief", "world"}
     finally:
         viewer.close()
 

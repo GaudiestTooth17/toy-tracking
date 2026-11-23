@@ -260,8 +260,7 @@ def _switch_map(sim: Simulation, config: ScenarioConfig, prepared: _PreparedMap,
     for agent, pose in zip(sim.agents, prepared.poses):
         if (pose.x, pose.y) != (agent.pose.x, agent.pose.y):
             say(f"{agent.name} moved from ({agent.pose.x}, {agent.pose.y}) to ({pose.x}, {pose.y}): a wall was in the way")
-            agent.pose = pose
-            agent.on_moved()
+            agent.move_to(pose, prepared.world.width, prepared.world.height)
         sim.sense_footprint(agent)
         if agent.active and prepared.world.overlaps_goal(pose.x, pose.y, agent.size):
             agent.status = AgentStatus.REACHED_GOAL
@@ -276,6 +275,9 @@ def _apply_power(sim: Simulation, config: ScenarioConfig, changed: list[str]) ->
 
 
 def _apply_agent_settings(sim: Simulation, config: ScenarioConfig, changed: list[str]) -> None:
+    if any(k.startswith("motion.") for k in changed):
+        for agent in sim.agents:
+            agent.motion = config.motion
     stale = any(k in changed for k in ("stale_weight", "stale_time"))
     vision = any(k.startswith("vision.") for k in changed)
     if not (stale or vision):
@@ -359,6 +361,8 @@ FORM_FIELDS: tuple[FormField, ...] = (
     FormField("vision.fov_degrees", "Field of view (degrees)", "Vision"),
     FormField("vision.max_range", "View distance (blank: no limit)", "Vision"),
     FormField("vision.sensor_malf_prob", "Sensor malfunction chance", "Vision"),
+    FormField("motion.slip_prob", "Slip chance", "Malfunctions"),
+    FormField("motion.localization_failure_prob", "Localization failure chance", "Malfunctions"),
     FormField("goal_speed", "Goal speed", "Moving things"),
     FormField("moving_walls", "Share of moving walls", "Moving things"),
     FormField("wall_speed", "Wall speed", "Moving things"),
@@ -436,6 +440,8 @@ _FLAGS = {
     "vision.fov_degrees": ("--fov", "fov"),
     "vision.max_range": ("--view-distance", "view_distance"),
     "vision.sensor_malf_prob": ("--sensor-malf-prob", "sensor_malf_prob"),
+    "motion.slip_prob": ("--slip-prob", "slip_prob"),
+    "motion.localization_failure_prob": ("--localization-failure-prob", "localization_failure_prob"),
     "goal_speed": ("--goal-speed", "goal_speed"),
     "moving_walls": ("--moving-walls", "moving_walls"),
     "wall_speed": ("--wall-speed", "wall_speed"),

@@ -8,7 +8,9 @@ categories:
 
 * An **assumption** checker measures whether something the agent relies on
   holds: 1 means it fully holds, 0 that it is fully broken. A value below
-  the assumption's ``threshold`` counts as broken.
+  the assumption's ``threshold`` counts as broken. An assumption made with
+  ``broken_above=True`` measures how far off something is instead, and a
+  value above its threshold counts as broken.
 * A **progress** checker measures how far along the agent is, such as how
   much of the map it has explored. It is only a measurement and is never
   broken.
@@ -37,7 +39,8 @@ CheckerFn = Callable[[Agent, Environment], float]
 
 @dataclass
 class Assumption:
-    """An assumption checker. Values below ``threshold`` count as broken.
+    """An assumption checker. Values below ``threshold`` count as broken,
+    or, with ``broken_above``, values above it.
     ``description`` is shown when hovering over its bar in the viewer (see
     :func:`checker_description`)."""
 
@@ -45,6 +48,11 @@ class Assumption:
     fn: CheckerFn
     threshold: float = 1.0
     description: str | None = None
+    broken_above: bool = False
+
+    def broken(self, value: float) -> bool:
+        """Whether ``value`` counts as broken."""
+        return value > self.threshold if self.broken_above else value < self.threshold
 
 
 @dataclass
@@ -145,7 +153,7 @@ class AlignmentTracker:
         self.progress_checkers: list[Progress] = []
         self.history: dict[str, dict[str, CheckerHistory]] = {}
         for a in assumptions or []:
-            self.add_assumption(a.name, a.fn, a.threshold, a.description)
+            self.add_assumption(a.name, a.fn, a.threshold, a.description, a.broken_above)
         for p in progress or []:
             self.add_progress(p.name, p.fn, p.bar, p.description)
 
@@ -159,13 +167,20 @@ class AlignmentTracker:
             raise ValueError(f"There is already a checker named {name!r}")
 
     def add_assumption(
-        self, name: str, fn: CheckerFn, threshold: float = 1.0, description: str | None = None
+        self,
+        name: str,
+        fn: CheckerFn,
+        threshold: float = 1.0,
+        description: str | None = None,
+        broken_above: bool = False,
     ) -> None:
         """Add an assumption checker. ``description`` is shown when hovering
         over its bar in the viewer; without one, the viewer uses
-        ``fn.description`` if ``fn`` has it (see :func:`checker_description`)."""
+        ``fn.description`` if ``fn`` has it (see :func:`checker_description`).
+        With ``broken_above``, values above ``threshold`` count as broken
+        instead of values below it."""
         self._check_name(name)
-        self.assumptions.append(Assumption(name, fn, threshold, description))
+        self.assumptions.append(Assumption(name, fn, threshold, description, broken_above))
 
     def add_progress(
         self,
@@ -179,11 +194,17 @@ class AlignmentTracker:
         self._check_name(name)
         self.progress_checkers.append(Progress(name, fn, bar, description))
 
-    def assumption(self, name: str | None = None, threshold: float = 1.0, description: str | None = None):
+    def assumption(
+        self,
+        name: str | None = None,
+        threshold: float = 1.0,
+        description: str | None = None,
+        broken_above: bool = False,
+    ):
         """Decorator form of :meth:`add_assumption`."""
 
         def register(fn: CheckerFn) -> CheckerFn:
-            self.add_assumption(name or fn.__name__, fn, threshold, description)
+            self.add_assumption(name or fn.__name__, fn, threshold, description, broken_above)
             return fn
 
         return register
@@ -210,7 +231,7 @@ class AlignmentTracker:
                 h = per_agent.setdefault(a.name, AssumptionHistory())
                 h.ticks.append(tick)
                 h.values.append(value)
-                if value < a.threshold:
+                if a.broken(value):
                     h.broken_ticks += 1
                     if h.first_broken_tick is None:
                         h.first_broken_tick = tick
@@ -228,7 +249,7 @@ class AlignmentTracker:
         if a is None:
             raise KeyError(f"No assumption named {assumption_name!r}")
         h = self.history.get(agent_name, {}).get(assumption_name)
-        return h is not None and h.latest is not None and h.latest < a.threshold
+        return h is not None and h.latest is not None and a.broken(h.latest)
 
     def ever_broken(self, agent_name: str) -> dict[str, int]:
         """Assumption name -> first tick it broke, for one agent."""
@@ -281,6 +302,18 @@ def _evaluate(checker: Assumption | Progress, agent: Agent, env: Environment) ->
 
 # --------------------------------------------------------------------------
 # Example checkers. Replace or extend these with your own.
+
+
+def believed_heading_is_true(agent: Agent, env: Environment) -> float:
+    """1 if the agent believes it faces the way it really does, else 0."""
+    return float(agent.believed_pose.heading == agent.pose.heading)
+
+
+def localization_error(agent: Agent, env: Environment) -> float:
+    """The Euclidean norm of the agent's position error: how far, in cells,
+    its believed position is from its true one. 0 when it knows where it is
+    (use with ``broken_above=True`` and threshold 0)."""
+    return float(math.hypot(*agent.position_error))
 
 
 def planned_path_clear(agent: Agent, env: Environment) -> float:
@@ -1555,6 +1588,8 @@ def default_tracker() -> AlignmentTracker:
     tracker.add_assumption('goal_stays_put', goal_stays_put)
     tracker.add_assumption('one_goal', one_goal)
     tracker.add_assumption('power_above_reserve', power_above_reserve)
+    tracker.add_assumption('Believed Heading is True', believed_heading_is_true)
+    tracker.add_assumption('Localization error is 0', localization_error, threshold=0.0, broken_above=True)
     tracker.add_progress('exploration', exploration)
     tracker.add_progress('Short Term Closing In', ClosingIn(100), bar=(-1.0, 1.0))
     tracker.add_progress('Mid Term Closing In', ClosingIn(500), bar=(-1.0, 1.0))
@@ -1565,5 +1600,4 @@ def default_tracker() -> AlignmentTracker:
                          HittingTime(mk_transition_fn_attracted_to_goal(1, .3), False), bar=(-1.0, 1.0))
     tracker.add_progress('Pulled by Goal Hitting Time (.2)',
                          HittingTime(mk_transition_fn_attracted_to_goal(1, .2), False), bar=(-1.0, 1.0))
-    tracker.add_progress('Brute Force', BruteForce(), bar=(-1.0, 1.0))
     return tracker
