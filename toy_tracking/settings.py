@@ -14,9 +14,9 @@ on a running simulation:
   the share of moving walls are applied once, to the new map.
 * Changing the share of moving walls stops every wall, then chooses walls
   again the same way as at the start. Walls painted by hand never move.
-* ``heading`` and ``random_walls`` only matter when a run starts, so they
-  take effect on the next restart (except that a map switch draws random
-  walls with the new count).
+* ``heading``, ``random_walls`` and ``random_goal`` only matter when a run
+  starts, so they take effect on the next restart (except that a map switch
+  places the goal and draws random walls with the new settings).
 
 Each change is recorded in ``sim.config_changes`` so a run can be replayed
 exactly (see :func:`toy_tracking.batch.replay`).
@@ -37,13 +37,15 @@ import numpy as np
 from .agent import AgentStatus, ExplorerAgent, Pose
 from .dynamics import moving_goal, moving_walls
 from .environment import Cell, Environment
-from .scenarios import ScenarioConfig, block_planned_path, random_walls
+from .scenarios import ScenarioConfig, block_planned_path, random_goal, random_walls
 
 if TYPE_CHECKING:
     from .simulation import Simulation
 
 # Settings that only matter when a run starts.
-RESTART_ONLY = frozenset({"heading", "random_walls"})
+RESTART_ONLY = frozenset({"heading", "random_walls", "random_goal"})
+# Restart-only settings that a map switch applies.
+_MAP_SETTINGS = frozenset({"random_walls", "random_goal"})
 
 
 @dataclass
@@ -100,6 +102,13 @@ def coerce(path: str, value: Any) -> Any:
             if isinstance(value, str):
                 return base[value.strip().upper()]
             return base(value)
+        if base is bool:
+            if isinstance(value, str):
+                text = value.strip().lower()
+                if text not in _BOOL_TEXT:
+                    raise ValueError
+                return _BOOL_TEXT[text]
+            return bool(value)
         if base is int:
             if isinstance(value, str):
                 value = value.strip()
@@ -114,6 +123,9 @@ def coerce(path: str, value: Any) -> Any:
     except (KeyError, ValueError, TypeError):
         raise ValueError(f"{path}: {value!r} isn't a valid {getattr(base, '__name__', base)}") from None
     return value
+
+
+_BOOL_TEXT = {"yes": True, "true": True, "on": True, "1": True, "no": False, "false": False, "off": False, "0": False}
 
 
 def with_changes(config: Any, changes: Mapping[str, Any], _prefix: str = "") -> Any:
@@ -189,7 +201,7 @@ def update_settings(sim: Simulation, changes: Mapping[str, Any] | ScenarioConfig
         _reschedule_block(sim, new.block_at, say)
 
     for path in changed:
-        restart = path in RESTART_ONLY and not (path == "random_walls" and map_changed)
+        restart = path in RESTART_ONLY and not (path in _MAP_SETTINGS and map_changed)
         (update.deferred if restart else update.applied).append(path)
         word = "on restart" if restart else "now"
         say(f"{path}: {to_json_value(before[path])} -> {to_json_value(after[path])} ({word})")
@@ -221,8 +233,14 @@ def _prepare_map(sim: Simulation, config: ScenarioConfig, rng: np.random.Generat
         h, w = sim.original.grid.shape
         nh, nw = original.grid.shape
         raise ValueError(f"The new map is {nw}x{nh}; it must be the same size as the current one ({w}x{h})")
+    walls = []
+    if config.random_goal:
+        try:
+            walls.append(random_goal(original, rng))
+        except ValueError as e:
+            raise ValueError(f"Can't load map {config.map_path}: {e}") from None
     world = original.copy()
-    walls = random_walls(world, rng, config.random_walls)
+    walls += random_walls(world, rng, config.random_walls)
     poses: list[Pose] = []
     for agent in sim.agents:
         poses.append(_place(world, agent.pose, agent.size, poses, [a.size for a in sim.agents]))
@@ -256,7 +274,7 @@ def _switch_map(sim: Simulation, config: ScenarioConfig, prepared: _PreparedMap,
     sim.painted = np.zeros(prepared.world.grid.shape, bool)
     sim.moved = np.zeros(prepared.world.grid.shape, bool)
     for desc in prepared.walls:
-        say(f"random {desc}")
+        say(f"random {desc}")  # the goal too, if it was placed at random
     for agent, pose in zip(sim.agents, prepared.poses):
         if (pose.x, pose.y) != (agent.pose.x, agent.pose.y):
             say(f"{agent.name} moved from ({agent.pose.x}, {agent.pose.y}) to ({pose.x}, {pose.y}): a wall was in the way")
@@ -349,6 +367,7 @@ class FormField:
 FORM_FIELDS: tuple[FormField, ...] = (
     FormField("map_path", "Map (same size)", "Map", is_file=True),
     FormField("random_walls", "Random walls", "Map", restart_only=True),
+    FormField("random_goal", "Random goal place", "Map", ("no", "yes"), restart_only=True),
     FormField("block_at", "Block path at tick (blank: never)", "Map"),
     FormField("seed", "Seed", "Map", restart_only=True),
     FormField("power.capacity", "Capacity", "Power"),
@@ -380,6 +399,8 @@ def form_values(config: ScenarioConfig, seed: int) -> dict[str, str]:
 def _text(value: Any) -> str:
     if value is None:
         return ""
+    if isinstance(value, bool):
+        return "yes" if value else "no"
     if isinstance(value, Enum):
         return value.name.lower()
     if isinstance(value, Path):
@@ -435,6 +456,7 @@ _FLAGS = {
     "stale_weight": ("--stale-weight", "stale_weight"),
     "stale_time": ("--stale-time", "stale_time"),
     "random_walls": ("--random-walls", "random_walls"),
+    "random_goal": ("--random-goal", "random_goal"),
     "block_at": ("--block-at", "block_at"),
     "max_ticks": ("--max-ticks", "max_ticks"),
     "vision.fov_degrees": ("--fov", "fov"),
@@ -463,6 +485,9 @@ def command_line(config: ScenarioConfig, seed: int, script: str = "view.py") -> 
         default = parser.get_default(dest)
         text = _text(value)
         if path != "map_path" and (value is None or text == _text(default)):
+            continue
+        if isinstance(value, bool):  # an on/off flag
+            parts.append(flag)
             continue
         parts += [flag, f'"{text}"' if " " in text else text]
     if seed != parser.get_default("seed"):

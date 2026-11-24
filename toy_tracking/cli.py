@@ -50,6 +50,12 @@ def _add_scenario_args(p: argparse.ArgumentParser) -> None:
         help="random wall segments added to the modified environment",
     )
     p.add_argument(
+        "--random-goal",
+        action="store_true",
+        help="move the goal to a random place the agent can reach (a 4x4 one if the map has none), "
+        "before the random walls are drawn",
+    )
+    p.add_argument(
         "--block-at",
         type=int,
         default=ScenarioConfig.block_at,
@@ -120,6 +126,7 @@ def _config(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Scenar
             stale_weight=args.stale_weight,
             stale_time=args.stale_time,
             random_walls=args.random_walls,
+            random_goal=args.random_goal,
             block_at=args.block_at,
             max_ticks=args.max_ticks,
             vision=vision,

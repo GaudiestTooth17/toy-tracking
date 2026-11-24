@@ -29,7 +29,7 @@ from .batch import replay, run_batch, run_rng, summarize
 from .dataset import Dataset, TickLog, load_dataset, load_tick_log
 from .environment import AGENT_SIZE, Cell, Entity, Environment
 from .sensing import Observation, look, touch
-from .scenarios import ScenarioConfig, block_planned_path, build_simulation, random_walls
+from .scenarios import ScenarioConfig, block_planned_path, build_simulation, random_goal, random_walls
 from .simulation import AgentResult, Simulation, SimulationResult, TickValues, default_agents
 from .vision import GainTracker, VisionConfig
 
@@ -74,6 +74,7 @@ __all__ = [
     "look_gains",
     "plan_exploration",
     "plan_path",
+    "random_goal",
     "random_walls",
     "look",
     "touch",

@@ -45,7 +45,7 @@ The left pane shows what the agent believes the environment is. Cells it has nev
 
 Press S, or start with `--settings`, to open a separate window with every setting from the command line. Edit the values, then:
 
-- **Apply** changes the running simulation. Most settings take effect at once. The ones marked "(on restart)" (starting heading, random walls and seed) are saved for the next restart.
+- **Apply** changes the running simulation. Most settings take effect at once. The ones marked "(on restart)" (starting heading, random walls, random goal place and seed) are saved for the next restart.
 - **Apply and restart** starts a new run with the new settings. R in the viewer also restarts with the current settings.
 - **Revert** puts back the current settings. **Copy view command** and **Copy batch command** copy the matching `view.py` and `batch.py` commands.
 
@@ -156,6 +156,7 @@ The columns are `run` (the run's number in the batch), `tick` (from 1), `agent` 
 | `--stale-weight` | 0.05 | maximum value of rechecking a seen cell, relative to an unseen cell (0 disables rechecking) |
 | `--stale-time` | 200 | ticks for a seen cell's value to reach about 63% of `--stale-weight` |
 | `--random-walls N` | 0 | add N random wall segments to the modified environment |
+| `--random-goal` | off | move the goal, keeping its shape, to a random place (a 4x4 goal if the map has none). The place covers only empty cells, no spawn, and the agent's body can reach it from every spawn on the map as drawn. It's placed before the random walls, which never cover it but can still cut it off. It counts as part of the map, so the original environment shows it too. A map switch places it again on the new map, reachable from that map's spawns |
 | `--block-at T` | – | at tick T, drop a wall onto the agent's planned path, or onto the true shortest path to the goal if the agent's own plan is too short |
 | `--fov` | 0 | field of view in degrees, from 0 (a straight beam as wide as the agent) to 180 |
 | `--view-distance` | no limit | how many cells the agent sees along each ray; required when `--fov` is above 0 |

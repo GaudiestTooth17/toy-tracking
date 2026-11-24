@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from scipy import ndimage
 
 from .agent import Heading, MotionConfig, PowerConfig, plan_path
 from .assumptions import AlignmentTracker, default_tracker
@@ -41,6 +42,56 @@ def random_walls(
     return added
 
 
+def random_goal(env: Environment, rng: np.random.Generator, size: int = AGENT_SIZE) -> str:
+    """Move the goal to a random place. Its cells keep their shape; a map
+    without a goal gets a ``size`` x ``size`` square. The new place covers
+    only empty cells, no spawn, and is somewhere a ``size`` x ``size`` body
+    can touch starting from every spawn (with the map as it is now). Raises
+    ``ValueError`` if there is no such place. Returns a description."""
+    goal = env.grid == Cell.GOAL
+    if goal.any():
+        ys, xs = np.nonzero(goal)
+        offsets = np.stack([ys - ys.min(), xs - xs.min()], axis=1)
+    else:
+        offsets = np.argwhere(np.ones((size, size), bool))
+    env.grid[goal] = Cell.EMPTY
+    h, w = offsets.max(axis=0) + 1
+    ny, nx = env.height - h + 1, env.width - w + 1
+    if ny <= 0 or nx <= 0:
+        raise ValueError("The goal doesn't fit on the map")
+
+    # Cells the goal may cover, and per spawn the cells its body can touch.
+    allowed = ~np.isin(env.grid, list(env.BLOCKING))
+    reachable = []
+    free = env.free_positions(size)
+    components, _ = ndimage.label(free)  # 4-neighbour connectivity
+    for s in env.spawns:
+        allowed[s.y : s.y + size, s.x : s.x + size] = False
+        label = components[s.y, s.x] if free[s.y, s.x] else -1
+        body = components == label
+        touched = np.zeros(env.grid.shape, bool)
+        for dy in range(size):
+            for dx in range(size):
+                touched[dy : dy + body.shape[0], dx : dx + body.shape[1]] |= body
+        reachable.append(touched)
+
+    ok = np.ones((ny, nx), bool)
+    for dy, dx in offsets:
+        ok &= allowed[dy : dy + ny, dx : dx + nx]
+    for touched in reachable:
+        hit = np.zeros((ny, nx), bool)
+        for dy, dx in offsets:
+            hit |= touched[dy : dy + ny, dx : dx + nx]
+        ok &= hit
+    places = np.argwhere(ok)
+    if len(places) == 0:
+        raise ValueError("There's no empty place for the goal that the agent can reach")
+    y, x = places[rng.integers(len(places))]
+    env.grid[offsets[:, 0] + y, offsets[:, 1] + x] = Cell.GOAL
+    env.version += 1
+    return f"goal {w}x{h} at ({x}, {y})"
+
+
 def block_planned_path(sim: Simulation, steps_ahead: int = 8, agent_index: int = 0) -> str:
     """Drop an agent-sized wall block onto the agent's planned path, at least
     ``steps_ahead`` moves ahead and clear of the agent's body and the goal.
@@ -73,6 +124,9 @@ class ScenarioConfig:
     stale_weight: float = 0.05
     stale_time: float = 200.0
     random_walls: int = 0
+    # Move the goal (or a 4x4 one, if the map has none) to a random place the
+    # agent can reach, before the random walls are drawn.
+    random_goal: bool = False
     block_at: int | None = None
     max_ticks: int = 10_000
     vision: VisionConfig = VisionConfig()
@@ -105,6 +159,8 @@ def build_simulation(
     # leaves the first two as they were.)
     sensor_rng, settings_rng, motion_rng = rng.spawn(3)
     original = Environment.from_bmp(config.map_path)
+    # Part of the map rather than a change to it, so the original has it too.
+    setup = [random_goal(original, rng)] if config.random_goal else []
     agents = default_agents(
         original,
         config.power,
@@ -124,7 +180,7 @@ def build_simulation(
         settings_rng=settings_rng,
         motion_rng=motion_rng,
     )
-    for desc in random_walls(sim.environment, rng, config.random_walls):
+    for desc in setup + random_walls(sim.environment, rng, config.random_walls):
         sim.change_log.append(f"setup: {desc}")
     # Drawn after the random walls, so turning movement on doesn't change them.
     if config.moving_walls > 0 and config.wall_speed > 0:

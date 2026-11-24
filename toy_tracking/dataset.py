@@ -365,6 +365,10 @@ def _parse(value: str, hint: Any) -> Any:
     if value == "" and NoneType in types:
         return None
     base = next(t for t in types if t is not NoneType)
+    if base is bool:
+        if value not in ("True", "False"):
+            raise ValueError(f"Expected True or False, not {value!r}")
+        return value == "True"
     if issubclass(base, Enum) and value in base.__members__:
         return base[value]
     return base(value)

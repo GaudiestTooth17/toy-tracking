@@ -2936,3 +2936,106 @@ def test_hitting_time_load_map_keeps_chains_only_for_the_same_cells():
     other.set(11, 0, Cell.EMPTY)  # one goal cell fewer
     checker.load_map(other)
     assert checker.chains == {}
+
+
+# ---------------------------------------------------------------- random goal
+
+
+def _walled_off_env(goal: bool):
+    """A 20x12 room with a spawn on the left and, behind a wall at x = 12, a
+    pocket on the right the agent can't get into."""
+    from toy_tracking.environment import Spawn
+
+    grid = np.zeros((12, 20), np.uint8)
+    grid[[0, -1], :] = Cell.WALL
+    grid[:, [0, -1]] = Cell.WALL
+    grid[:, 12] = Cell.WALL
+    if goal:
+        grid[2:4, 8:11] = Cell.GOAL  # 3x2
+    return Environment(grid, [Spawn(1, 1)])
+
+
+def test_random_goal_keeps_its_shape_and_stays_reachable():
+    from toy_tracking import random_goal
+
+    places = set()
+    for seed in range(60):
+        env = _walled_off_env(goal=True)
+        desc = random_goal(env, np.random.default_rng(seed))
+        ys, xs = np.nonzero(env.grid == Cell.GOAL)
+        assert len(ys) == 6 and np.ptp(xs) == 2 and np.ptp(ys) == 1  # same 3x2 block
+        assert desc == f"goal 3x2 at ({xs.min()}, {ys.min()})"
+        assert xs.max() < 12  # not behind the wall
+        assert not (env.grid[1:5, 1:5] == Cell.GOAL).any()  # not on the spawn
+        places.add((xs.min(), ys.min()))
+    assert len(places) > 10
+
+
+def test_random_goal_adds_a_goal_to_a_map_without_one():
+    from toy_tracking import random_goal
+
+    env = _walled_off_env(goal=False)
+    random_goal(env, np.random.default_rng(0))
+    ys, xs = np.nonzero(env.grid == Cell.GOAL)
+    assert len(ys) == 16 and np.ptp(xs) == 3 and np.ptp(ys) == 3
+
+
+def test_random_goal_fails_when_nowhere_is_reachable():
+    from toy_tracking import random_goal
+
+    env = _walled_off_env(goal=False)
+    env.grid[1:-1, 5] = Cell.WALL
+    env.grid[5, 1:5] = Cell.WALL  # the agent can't leave its spawn
+    with pytest.raises(ValueError, match="no empty place"):
+        random_goal(env, np.random.default_rng(0))
+
+
+def test_random_goal_scenarios_are_reproducible_and_saved(tmp_path):
+    from toy_tracking import replay
+
+    config = ScenarioConfig(MAPS / "one_wall.bmp", random_goal=True, random_walls=3, max_ticks=80)
+    painted = Environment.from_bmp(MAPS / "one_wall.bmp").goal_cells().tolist()
+    goals = []
+    for seed in range(5):
+        sim = build_simulation(config, np.random.default_rng(seed))
+        cells = sim.environment.goal_cells().tolist()
+        assert cells == sim.original.goal_cells().tolist()  # part of the map, not a change
+        assert sim.change_log[0].startswith("setup: goal ")
+        assert cells == build_simulation(config, np.random.default_rng(seed)).environment.goal_cells().tolist()
+        goals.append(cells)
+    assert any(g != painted for g in goals) and len({str(g) for g in goals}) > 1
+
+    data = run_batch(lambda i, rng: build_simulation(config, rng), 2, seed=5)
+    data.save(tmp_path / "log.csv")
+    loaded = load_dataset(tmp_path / "log.csv")
+    assert loaded == data and loaded[0].config.random_goal is True
+    for run, saved in enumerate(loaded):
+        assert replay(saved, run) == saved
+    # Without the setting, nothing else a seed decides changes.
+    off = build_simulation(replace(config, random_goal=False), np.random.default_rng(0))
+    assert off.environment.goal_cells().tolist() == painted
+
+
+def test_random_goal_setting_waits_for_a_restart_and_round_trips():
+    import argparse, shlex
+    from toy_tracking.cli import _add_scenario_args
+    from toy_tracking.settings import command_line, form_values, parse_form
+
+    sim = _scenario()
+    update = sim.update_config({"random_goal": "yes"})
+    assert update.deferred == ["random_goal"] and sim.config.random_goal is True
+
+    config = ScenarioConfig(MAPS / "one_wall.bmp")
+    values = form_values(config, 0)
+    assert values["random_goal"] == "no"
+    changes, _ = parse_form({**values, "random_goal": "yes"}, config, 0)
+    assert changes == {"random_goal": "yes"}
+    with pytest.raises(ValueError, match="random_goal"):
+        parse_form({**values, "random_goal": "maybe"}, config, 0)
+
+    parser = argparse.ArgumentParser()
+    _add_scenario_args(parser)
+    assert "--random-goal" not in command_line(config, 0)
+    line = command_line(replace(config, random_goal=True), 0, "batch.py")
+    assert "--random-goal" in line
+    assert parser.parse_args(shlex.split(line)[2:]).random_goal is True
