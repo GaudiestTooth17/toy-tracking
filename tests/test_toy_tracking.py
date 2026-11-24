@@ -1763,6 +1763,18 @@ def test_brush_skips_protected_goal_and_out_of_bounds():
 # ---------------------------------------------------------------------- dataset
 
 
+def test_parallel_batch_equals_serial():
+    from functools import partial
+    from toy_tracking.cli import _build
+
+    config = ScenarioConfig(MAPS / "one_wall.bmp", random_walls=3, max_ticks=60)
+    make = partial(_build, config)
+    seen = []
+    parallel = run_batch(make, 5, seed=7, workers=3, progress=lambda i, r: seen.append(i))
+    assert parallel == run_batch(make, 5, seed=7)
+    assert seen == list(range(5))
+
+
 def test_real_batch_round_trips_through_disk(tmp_path):
     config = ScenarioConfig(MAPS / "one_wall.bmp", random_walls=3, block_at=5)
     data = run_batch(lambda i, rng: build_simulation(config, rng), 4, seed=1)

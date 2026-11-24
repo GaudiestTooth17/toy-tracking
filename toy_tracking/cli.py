@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+from functools import partial
 
 import numpy as np
 
@@ -104,6 +105,11 @@ def _add_scenario_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--seed", type=int, default=0)
 
 
+def _build(config: ScenarioConfig, run: int, rng: np.random.Generator):
+    """A picklable simulation factory, so batch runs can go to worker processes."""
+    return build_simulation(config, rng)
+
+
 def _config(parser: argparse.ArgumentParser, args: argparse.Namespace) -> ScenarioConfig:
     try:
         vision = VisionConfig(args.fov, args.view_distance, args.sensor_malf_prob)
@@ -158,11 +164,16 @@ def batch(argv: list[str] | None = None) -> None:
         default=None,
         help="write every checker's value at every tick to a CSV, or an NPZ file if the name ends in .npz",
     )
+    parser.add_argument(
+        "--workers", type=int, default=8, help="processes to run simulations in (default: 8; 1 runs them one at a time)"
+    )
     args = parser.parse_args(argv)
+    if args.workers < 1:
+        parser.error("--workers must be at least 1")
     config = _config(parser, args)
 
     results = run_batch(
-        lambda i, rng: build_simulation(config, rng), args.runs, seed=args.seed
+        partial(_build, config), args.runs, seed=args.seed, workers=args.workers
     )
     print(summarize(results))
     if args.out:

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 from statistics import mean
 
 import numpy as np
@@ -38,26 +40,47 @@ def replay(result: SimulationResult, run: int, tracker: AlignmentTracker | None 
     return out
 
 
+def _run_one(make_simulation: SimulationFactory, entropy: int, i: int) -> SimulationResult:
+    result = make_simulation(i, run_rng(entropy, i)).run()
+    result.seed = entropy
+    return result
+
+
 def run_batch(
     make_simulation: SimulationFactory,
     runs: int,
     seed: int | None = 0,
     progress: Callable[[int, SimulationResult], None] | None = None,
+    workers: int = 1,
 ) -> Dataset:
     """Run ``runs`` simulations built by ``make_simulation(run_index, rng)``.
 
     Each run gets its own generator derived from ``seed`` so a batch is
     reproducible. Each result records the seed, including the one chosen if
     ``seed`` is None, and :func:`run_rng` recreates a run's generator from it.
+
+    With ``workers`` above 1 the runs are spread over that many processes.
+    ``make_simulation`` must then be picklable (a module-level function or a
+    :func:`functools.partial` of one, not a lambda). Results come back in run
+    order and equal those of a single-process batch; ``progress`` is called
+    in run order too, as results arrive.
     """
     entropy = np.random.SeedSequence(seed).entropy
+    run = partial(_run_one, make_simulation, entropy)
     results = []
-    for i in range(runs):
-        result = make_simulation(i, run_rng(entropy, i)).run()
-        result.seed = entropy
-        results.append(result)
-        if progress:
-            progress(i, result)
+    if workers > 1 and runs > 1:
+        with ProcessPoolExecutor(max_workers=min(workers, runs)) as pool:
+            outcomes = pool.map(run, range(runs))
+            for i, result in enumerate(outcomes):
+                results.append(result)
+                if progress:
+                    progress(i, result)
+    else:
+        for i in range(runs):
+            result = run(i)
+            results.append(result)
+            if progress:
+                progress(i, result)
     return Dataset(results)
 
 

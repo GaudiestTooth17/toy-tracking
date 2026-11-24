@@ -92,7 +92,7 @@ The agent starts knowing only the grid's size and that its own 4x4 footprint is 
 python batch.py --map maps/turns.bmp --runs 100 --random-walls 4 --out results.csv
 ```
 
-This prints a summary (success rate, power used, how often each assumption broke, the progress checkers' mean values) and saves the results. Each batch is reproducible from `--seed`.
+This prints a summary (success rate, power used, how often each assumption broke, the progress checkers' mean values) and saves the results. Each batch is reproducible from `--seed`. Runs are spread over 8 processes by default (`--workers N`, or `--workers 1` to run them one at a time); the results are the same for any number of workers.
 
 ### Saving and loading results
 
