@@ -1,5 +1,11 @@
+# Works with regular CPython and with free-threaded CPython 3.14 (python3.14t),
+# where batch.py runs its workers as threads. On 3.14t every package installs
+# from a wheel except pymunk, which has no free-threaded wheels: pip downloads
+# its source from PyPI and builds it, so a C compiler is needed. None of these
+# turn the GIL back on.
 arcade==3.3.3
-numpy==2.5.4
-pillow==11.3.0
-pytest==9.1.1
+numpy==2.5.5
+pillow==11.3.0  # arcade 3.3.3 needs pillow 11.3.x
+pymunk==6.9.0  # arcade 3.3.3 needs pymunk 6.9.x; built from source on 3.14t
+pytest==9.2.0
 scipy==1.18.1

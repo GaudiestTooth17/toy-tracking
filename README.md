@@ -4,13 +4,15 @@ Assumption alignment tracking in a grid world. See `SPEC.md` for the requirement
 
 ## Setup
 
-Requires Python 3.13. arcade depends on `pymunk`, which doesn't install on 3.14.
+Requires Python 3.13, or free-threaded Python 3.14 (`python3.14t`), on which `batch.py` runs its workers as threads instead of subprocesses.
 
 ```
 python3.13 -m venv venv
 source venv/bin/activate        # Windows: venv\Scripts\activate
 pip install -r requirements.txt
 ```
+
+For free threading, make the venv with `python3.14t -m venv venv` (or `uv venv --python 3.14t venv`) instead. arcade needs `pymunk` 6.9, which has no free-threaded wheels, so pip downloads its source from PyPI and builds it. That needs a C compiler and Python's headers (`Python.h`). Pythons from uv, pyenv or python.org include the headers; with a Linux distribution's Python, install its `-dev` package too, such as `python3.14-nogil-dev`. Every other package installs from a wheel, and none of them turn the GIL back on.
 
 Run every command below from the project root with the venv activated. You don't need to install the project itself.
 
@@ -92,7 +94,7 @@ The agent starts knowing only the grid's size and that its own 4x4 footprint is 
 python batch.py --map maps/turns.bmp --runs 100 --random-walls 4 --out results.csv
 ```
 
-This prints a summary (success rate, power used, how often each assumption broke, the progress checkers' mean values) and saves the results. Each batch is reproducible from `--seed`. Runs are spread over 8 processes by default (`--workers N`, or `--workers 1` to run them one at a time); the results are the same for any number of workers.
+This prints a summary (success rate, power used, how often each assumption broke, the progress checkers' mean values) and saves the results. Each batch is reproducible from `--seed`. Runs are spread over 8 workers by default (`--workers N`, or `--workers 1` to run them one at a time); the results are the same for any number of workers. On a free-threaded Python (such as `python3.14t`) with the GIL off, the workers are threads. Otherwise `batch.py` prints a warning saying why and runs them as subprocesses. In code, `run_batch(..., workers=N)` makes the same choice (`free_threading()` tells you which it will be) without the warning. With threads, each call of the factory has to build its own objects, such as its own tracker, since runs share memory; with processes, the factory has to be picklable, so not a lambda.
 
 ### Saving and loading results
 

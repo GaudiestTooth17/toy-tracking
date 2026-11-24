@@ -1775,6 +1775,38 @@ def test_parallel_batch_equals_serial():
     assert seen == list(range(5))
 
 
+def test_batch_uses_threads_when_free_threading(monkeypatch):
+    import toy_tracking.batch as batching
+
+    monkeypatch.setattr(batching, "free_threading", lambda: True)
+    config = ScenarioConfig(MAPS / "one_wall.bmp", random_walls=3, max_ticks=60)
+    make = lambda i, rng: build_simulation(config, rng)  # threads don't pickle it
+    seen = []
+    threaded = run_batch(make, 5, seed=7, workers=3, progress=lambda i, r: seen.append(i))
+    assert threaded == run_batch(make, 5, seed=7)
+    assert seen == list(range(5))
+
+
+def test_batch_warns_when_falling_back_to_processes(monkeypatch, capsys):
+    import toy_tracking.batch as batching
+    from toy_tracking.cli import batch
+
+    argv = ["--map", str(MAPS / "one_wall.bmp"), "--runs", "2", "--max-ticks", "20", "--workers", "2"]
+    for build, words in ((False, "isn't a free-threaded build"), (True, "turned back on")):
+        monkeypatch.setattr(batching, "free_threading", lambda: False)
+        monkeypatch.setattr(batching, "free_threaded_build", lambda: build)
+        batch(argv)
+        out = capsys.readouterr()
+        assert words in out.err and "2 workers run as subprocesses" in out.err
+        assert "runs: 2" in out.out
+    monkeypatch.setattr(batching, "free_threading", lambda: True)
+    batch(argv)
+    assert capsys.readouterr().err == ""
+    monkeypatch.setattr(batching, "free_threading", lambda: False)
+    batch(argv[:-1] + ["1"])  # no parallelism, nothing to warn about
+    assert capsys.readouterr().err == ""
+
+
 def test_real_batch_round_trips_through_disk(tmp_path):
     config = ScenarioConfig(MAPS / "one_wall.bmp", random_walls=3, block_at=5)
     data = run_batch(lambda i, rng: build_simulation(config, rng), 4, seed=1)

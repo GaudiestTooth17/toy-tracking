@@ -8,11 +8,13 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from functools import partial
 
 import numpy as np
 
 from .agent import Heading, MotionConfig, PowerConfig
+from . import batch as batching
 from .batch import run_batch, summarize
 from .scenarios import ScenarioConfig, build_simulation
 from .vision import VisionConfig
@@ -139,6 +141,17 @@ def _config(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Scenar
         parser.error(str(e))
 
 
+def _gil_warning(workers: int) -> str:
+    if batching.free_threaded_build():
+        why = "the GIL has been turned back on (by PYTHON_GIL=1, -X gil=1, or a package not marked safe for free threading)"
+    else:
+        why = "this Python isn't a free-threaded build"
+    return (
+        f"warning: {why}, so the {workers} workers run as subprocesses instead of threads. "
+        "A free-threaded Python, such as python3.14t, runs them as threads."
+    )
+
+
 def view(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="view.py", description="Real-time visualisation")
     _add_scenario_args(parser)
@@ -172,12 +185,15 @@ def batch(argv: list[str] | None = None) -> None:
         help="write every checker's value at every tick to a CSV, or an NPZ file if the name ends in .npz",
     )
     parser.add_argument(
-        "--workers", type=int, default=8, help="processes to run simulations in (default: 8; 1 runs them one at a time)"
+        "--workers", type=int, default=8, help="threads (on a free-threaded Python) or else processes to run simulations in "
+        "(default: 8; 1 runs them one at a time)"
     )
     args = parser.parse_args(argv)
     if args.workers < 1:
         parser.error("--workers must be at least 1")
     config = _config(parser, args)
+    if args.workers > 1 and args.runs > 1 and not batching.free_threading():
+        print(_gil_warning(args.workers), file=sys.stderr)
 
     results = run_batch(
         partial(_build, config), args.runs, seed=args.seed, workers=args.workers

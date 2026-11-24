@@ -25,7 +25,7 @@ from .assumptions import (
     ProgressSummary,
     default_tracker,
 )
-from .batch import replay, run_batch, run_rng, summarize
+from .batch import free_threading, replay, run_batch, run_rng, summarize
 from .dataset import Dataset, TickLog, load_dataset, load_tick_log
 from .environment import AGENT_SIZE, Cell, Entity, Environment
 from .sensing import Observation, look, touch
@@ -79,6 +79,7 @@ __all__ = [
     "look",
     "touch",
     "replay",
+    "free_threading",
     "run_batch",
     "run_rng",
     "summarize",

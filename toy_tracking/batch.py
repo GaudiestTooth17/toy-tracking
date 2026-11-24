@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import sys
+import sysconfig
 from collections.abc import Callable
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from functools import partial
 from statistics import mean
 
@@ -40,6 +42,20 @@ def replay(result: SimulationResult, run: int, tracker: AlignmentTracker | None 
     return out
 
 
+def free_threading() -> bool:
+    """Whether threads can run Python code in parallel: a free-threaded build
+    (such as python3.14t) with the GIL off right now. A package that isn't
+    marked safe for free threading turns the GIL back on when imported."""
+    is_gil_enabled = getattr(sys, "_is_gil_enabled", None)
+    return is_gil_enabled is not None and not is_gil_enabled()
+
+
+def free_threaded_build() -> bool:
+    """Whether this Python was built for free threading, even if the GIL has
+    since been turned back on."""
+    return bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+
+
 def _run_one(make_simulation: SimulationFactory, entropy: int, i: int) -> SimulationResult:
     result = make_simulation(i, run_rng(entropy, i)).run()
     result.seed = entropy
@@ -59,17 +75,21 @@ def run_batch(
     reproducible. Each result records the seed, including the one chosen if
     ``seed`` is None, and :func:`run_rng` recreates a run's generator from it.
 
-    With ``workers`` above 1 the runs are spread over that many processes.
-    ``make_simulation`` must then be picklable (a module-level function or a
-    :func:`functools.partial` of one, not a lambda). Results come back in run
-    order and equal those of a single-process batch; ``progress`` is called
-    in run order too, as results arrive.
+    With ``workers`` above 1 the runs are spread over that many threads when
+    :func:`free_threading` is true, and otherwise over that many processes.
+    Threads share memory, so each call of ``make_simulation`` must build its
+    own objects (a new tracker, for instance, rather than one shared by every
+    run). Processes need ``make_simulation`` to be picklable (a module-level
+    function or a :func:`functools.partial` of one, not a lambda). Either
+    way, results come back in run order and equal those of a one-at-a-time
+    batch; ``progress`` is called in run order too, as results arrive.
     """
     entropy = np.random.SeedSequence(seed).entropy
     run = partial(_run_one, make_simulation, entropy)
     results = []
     if workers > 1 and runs > 1:
-        with ProcessPoolExecutor(max_workers=min(workers, runs)) as pool:
+        executor = ThreadPoolExecutor if free_threading() else ProcessPoolExecutor
+        with executor(max_workers=min(workers, runs)) as pool:
             outcomes = pool.map(run, range(runs))
             for i, result in enumerate(outcomes):
                 results.append(result)
