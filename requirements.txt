@@ -9,3 +9,5 @@ pillow==11.3.0  # arcade 3.3.3 needs pillow 11.3.x
 pymunk==6.9.0  # arcade 3.3.3 needs pymunk 6.9.x; built from source on 3.14t
 pytest==9.2.0
 scipy==1.18.1
+scikit-learn
+matplotlib

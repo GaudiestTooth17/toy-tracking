@@ -130,6 +130,9 @@ Profiled one chain build from the spawn (1, 1). Expected hitting time from there
 - If chain building ever needs to be faster, the place to work on is the Python loop (e.g. a vectorised transition_fn), not the solver.
 - Follow-up (2026-11-16): moved the checks and matrix assembly out of the per-state loop (bulk numpy checks, edge list precomputed in the constructor). Building P went from 206 ms to 14 ms with an identical matrix; a full chain is now about 136 ms, most of it the spsolve.
 
+# ML Notes
+PCA and TSNE didn't turn up any obvious clusters. I tried by looking at ticks 50 and 500. I think I need to start aggregating multiple ticks of data together.
+
 # TODO
 - Add another agent with minimal communication
 - Add sensor localization noise

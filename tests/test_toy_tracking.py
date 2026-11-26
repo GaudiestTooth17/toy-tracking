@@ -1998,22 +1998,54 @@ def test_ml_loads_tick_log_runs(tmp_path):
     log = data.tick_log()
     for name in ("ticks.csv", "ticks.npz"):
         log.save(tmp_path / name)
-        header, runs = load_tick_runs(tmp_path / name)
-        assert header == log.header[1:] and len(runs) == 3
-        for run, (r, rows) in enumerate(zip(data, runs)):
-            assert np.array_equal(rows, log.data[log.column("run") == run][:, 1:], equal_nan=True)
-            assert len(rows) == r.ticks
-        assert runs[1].base is not None  # views, not copies
+        header, table = load_tick_runs(tmp_path / name)
+        assert header == {c: j for j, c in enumerate(log.header)}
+        assert np.array_equal(table, log.data, equal_nan=True)
+        for run, r in enumerate(data):
+            assert (table[:, header["run"]] == run).sum() == r.ticks
 
         column = log.header[-1]
-        header, runs = load_tick_runs(tmp_path / name, ["tick", column], dtype=np.float32)
-        assert header == ["tick", column] and runs[2].dtype == np.float32
-        assert (runs[2][:, 0] == np.arange(1, data[2].ticks + 1)).all()
+        header, table = load_tick_runs(tmp_path / name, ["tick", column], dtype=np.float32)
+        assert header == {"run": 0, "tick": 1, column: 2} and table.dtype == np.float32
+        rows = table[table[:, header["run"]] == 2]
+        assert (rows[:, header["tick"]] == np.arange(1, data[2].ticks + 1)).all()
+        assert np.array_equal(table, log.data[:, [0, 1, len(log.header) - 1]].astype(np.float32), equal_nan=True)
+        assert list(load_tick_runs(tmp_path / name, ["run", "tick"])[0]) == ["run", "tick"]
         with pytest.raises(ValueError, match="nope"):
             load_tick_runs(tmp_path / name, ["nope"])
 
     Dataset([]).tick_log().save(tmp_path / "empty.csv")
-    assert load_tick_runs(tmp_path / "empty.csv")[1] == []
+    header, table = load_tick_runs(tmp_path / "empty.csv")
+    assert table.shape == (0, len(header))
+
+
+def test_ml_loads_run_summaries(tmp_path):
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from ml import load_run_summaries
+
+    config = ScenarioConfig(MAPS / "one_wall.bmp", random_walls=3, max_ticks=40)
+    data = run_batch(lambda i, rng: build_simulation(config, rng), 3, seed=2)
+    data.save(tmp_path / "log.csv")
+    header, table, categories = load_run_summaries(tmp_path / "log.csv")
+    assert header["run"] == 0 and "changes" not in header and "config_changes" not in header
+    assert list(header.values()) == list(range(len(header)))
+    assert table.shape == (3, len(header))
+    column = lambda name: table[:, header[name]]
+    assert (column("run") == [0, 1, 2]).all()
+    assert (column("ticks") == [r.ticks for r in data]).all()
+    assert categories["name"] == ["agent"] and (column("name") == 0).all()
+    statuses = [r.agents[0].status.value for r in data]
+    assert [categories["status"][int(k)] for k in column("status")] == statuses
+    assert (column("config.random_goal") == 0).all()  # False
+    assert np.isnan(column("config.block_at")).all()  # empty
+
+    header, table, categories = load_run_summaries(tmp_path / "log.csv", ["ticks", "changes"], np.float32)
+    assert header == {"ticks": 0, "changes": 1} and table.dtype == np.float32
+    assert "changes" in categories
+    with pytest.raises(ValueError, match="nope"):
+        load_run_summaries(tmp_path / "log.csv", ["nope"])
 
 
 def test_tick_log_marks_missing_values_nan(tmp_path):
