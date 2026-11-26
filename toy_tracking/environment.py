@@ -151,8 +151,9 @@ class Environment:
         return Cell(self.grid[y, x])
 
     def region(self, x: int, y: int, width: int, height: int) -> np.ndarray:
-        """The cells of a rectangle, clipped to the grid."""
-        return self.grid[max(y, 0) : y + height, max(x, 0) : x + width]
+        """The cells of a rectangle, clipped to the grid (empty if it's
+        wholly off the grid)."""
+        return self.grid[window(self.grid.shape, x, y, width, height)]
 
     def footprint_free(self, x: int, y: int, size: int = AGENT_SIZE) -> bool:
         if x < 0 or y < 0 or x + size > self.width or y + size > self.height:
@@ -259,6 +260,15 @@ def connected_components(mask: np.ndarray) -> list[np.ndarray]:
                     stack.append((ny, nx))
         groups.append(np.array(sorted(cells)))
     return groups
+
+
+def window(shape: tuple[int, ...], x: int, y: int, width: int, height: int) -> tuple[slice, slice]:
+    """Index of a rectangle into an array of ``shape`` (rows, columns),
+    clipped to it. Unlike plain slicing, a rectangle partly or wholly past
+    the top or left edge doesn't wrap around to the other side."""
+    rows, cols = shape[0], shape[1]
+    y0, x0 = min(max(y, 0), rows), min(max(x, 0), cols)
+    return slice(y0, max(y0, min(y + height, rows))), slice(x0, max(x0, min(x + width, cols)))
 
 
 def _window_count(mask: np.ndarray, size: int) -> np.ndarray:

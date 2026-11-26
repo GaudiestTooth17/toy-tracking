@@ -682,13 +682,16 @@ def test_lost_agents_see_the_world_shifted():
     assert (seen.xs - ex <= 20).all()
     assert set(seen.xs[seen.values == Cell.WALL].tolist()) == {20 + ex}
 
-    # The believed position can't leave the map.
+    # The map's edges don't limit the error: from a corner, the believed
+    # position wanders off the map, and every failure counts.
     corner = _scripted(Move.WAIT, MotionConfig(localization_failure_prob=1.0), Pose(1, 1, Heading.EAST))
     sim = Simulation(env, agents=[corner], tracker=_light_tracker(), motion_rng=np.random.default_rng(4))
+    off_map = 0
     for _ in range(200):
         sim.step()
-    b = corner.believed_pose
-    assert 0 <= b.x <= env.width - 4 and 0 <= b.y <= env.height - 4
+        b = corner.believed_pose
+        off_map += not (0 <= b.x <= env.width - 4 and 0 <= b.y <= env.height - 4)
+    assert off_map > 0 and corner.stats.localization_failures == 200
 
     # An explorer keeps going on its shifted belief.
     config = ScenarioConfig(MAPS / "turns.bmp", motion=MotionConfig(0.1, 0.05), max_ticks=300)
@@ -766,11 +769,42 @@ def test_localization_checker():
 def test_moving_an_agent_from_outside_keeps_its_error():
     agent = _scripted(Move.WAIT, None, Pose(5, 5, Heading.NORTH))
     agent.position_error = (3, 0)
-    agent.move_to(Pose(5, 7, Heading.NORTH), 40, 20)
+    agent.move_to(Pose(5, 7, Heading.NORTH))
     assert agent.pose == Pose(5, 7, Heading.NORTH) and agent.believed_pose == Pose(8, 7, Heading.NORTH)
-    agent.move_to(Pose(4, 4, Heading.NORTH), 9, 9)
-    assert agent.believed_pose == Pose(5, 4, Heading.NORTH)  # kept on the map
-    assert agent.position_error == (1, 0)
+    agent.move_to(Pose(4, 4, Heading.NORTH))
+    assert agent.position_error == (3, 0)  # even where that puts its belief off the map
+
+
+def test_region_clips_rectangles_off_the_grid():
+    from toy_tracking.environment import window
+
+    env = make_env()  # 20 x 10
+    assert env.region(-2, 1, 4, 2).shape == (2, 2)
+    assert env.region(18, 8, 4, 4).shape == (2, 2)
+    # Wholly off the grid on any side: nothing, not a wrap to the far side.
+    for x, y in ((-10, 1), (22, 1), (1, -9), (1, 11), (-10, -10)):
+        assert env.region(x, y, 4, 4).size == 0
+    a = np.zeros((10, 20))
+    a[window(a.shape, -10, 1, 4, 4)] = 1
+    assert not a.any()
+
+
+def test_explorer_keeps_going_with_its_belief_off_the_map():
+    from toy_tracking import ExplorerAgent
+
+    env = make_env(width=40, height=20, spawn=(2, 8), goal=(34, 2))
+    # Really near the west edge, believing it is partly (-2) or wholly (-10)
+    # past it. The edge never corrects the error, and nothing is looked up
+    # off the map.
+    for error in (-2, -10):
+        explorer = ExplorerAgent(Pose(2, 8, Heading.EAST), env.width, env.height)
+        explorer.position_error = (error, 0)
+        sim = Simulation(env, agents=[explorer], tracker=_light_tracker())
+        for _ in range(30):
+            sim.step()
+        assert explorer.position_error == (error, 0)
+        if error == -2:
+            assert explorer.stats.moves > 20  # it keeps exploring
 
 
 def test_motion_settings_change_mid_run_and_on_the_command_line():
@@ -1673,6 +1707,33 @@ def test_one_goal_counts_separate_goals():
     none = env.copy()
     none.clear(20, 3, 4, 4)
     assert one_goal(agent, none) == 0.0
+
+
+@pytest.mark.parametrize("heading, error", [(Heading.EAST, 1), (Heading.WEST, -1)])
+def test_explorer_plan_leading_off_map_after_localization_failure(heading, error):
+    # About to step to the map's edge when a localization failure (which the
+    # agent doesn't notice) shifts its believed pose a cell towards it: the
+    # unchanged plan leads off the map from there.
+    from collections import deque
+
+    config = ScenarioConfig(MAPS / "big.bmp", vision=VisionConfig(fov_degrees=30, max_range=30))
+    sim = build_simulation(config, np.random.default_rng(0))
+    agent = sim.agents[0]
+    w, s, y = sim.environment.width, agent.size, 100
+    agent.belief.grid[y - 2 : y + s + 2] = Cell.EMPTY
+    x = w - s - 1 if heading is Heading.EAST else 1  # a cell from the edge
+    edge = x + heading.delta[0]
+    agent.pose = Pose(x, y, heading)
+    agent.plan, agent._path = deque([Move.FORWARD]), deque([Pose(edge, y, heading)])
+    agent.target, agent._target_gain, agent.needs_replan = agent._path[-1], 0.0, False
+    agent.position_error = (error, 0)
+    assert agent.believed_pose.x == edge
+
+    gains = agent.gains()
+    action = agent.decide()
+    assert action.move is Move.FORWARD
+    per_dir = gains[:, y, edge]  # looks as from the edge, not the far side
+    assert per_dir[action.look] == per_dir.max()
 
 
 def test_explorer_forgets_other_goals_when_it_sees_one():

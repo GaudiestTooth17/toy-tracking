@@ -21,7 +21,7 @@ import numpy as np
 from scipy.sparse import csr_array
 from scipy.sparse.csgraph import dijkstra, shortest_path
 
-from .environment import AGENT_SIZE, Cell, Environment, connected_components
+from .environment import AGENT_SIZE, Cell, Environment, connected_components, window
 from .vision import GainTracker, VisionConfig
 from .vision import look_gains as vision_look_gains
 
@@ -131,8 +131,9 @@ class MotionConfig:
       is still charged for the action it meant.
     * ``localization_failure_prob``: the chance each tick that the agent's
       believed position moves one cell further off, in a direction chosen
-      uniformly at random (among those that keep its believed body on the
-      map). The agent doesn't notice.
+      uniformly at random. The agent doesn't notice. The map's edges don't
+      limit or correct the error, so the believed body can be partly or
+      wholly off the map.
     """
 
     slip_prob: float = 0.0
@@ -232,20 +233,10 @@ class Agent:
         dx, dy = self.position_error
         return pose if (dx, dy) == (0, 0) else Pose(pose.x - dx, pose.y - dy, pose.heading)
 
-    def keep_belief_on_map(self, width: int, height: int) -> None:
-        """Shrink the position error as little as needed for the believed
-        body to fit a ``width`` by ``height`` map."""
-        b = self.believed_pose
-        c = clamp_pose(b, self.size, width, height)
-        if c is not b:
-            self.position_error = (c.x - self.pose.x, c.y - self.pose.y)
-
-    def move_to(self, pose: Pose, width: int, height: int) -> None:
+    def move_to(self, pose: Pose) -> None:
         """Put the agent at ``pose`` from outside (not by its own action),
-        telling it: its position error is kept (as far as the ``width`` by
-        ``height`` map allows)."""
+        telling it: its position error is kept."""
         self.pose = pose
-        self.keep_belief_on_map(width, height)
         self.on_moved()
 
     @property
@@ -330,7 +321,7 @@ class ExplorerAgent(Agent):
         self.belief.clear(pose.x, pose.y, self.size, self.size)
         # Tick each cell was last observed; -1 for never.
         self.last_seen = np.full((height, width), -1, dtype=np.int64)
-        self.last_seen[pose.y : pose.y + self.size, pose.x : pose.x + self.size] = 0
+        self.last_seen[window(self.last_seen.shape, pose.x, pose.y, self.size, self.size)] = 0
         self.mode = Mode.EXPLORE
         # Added to path cost when scoring exploration targets, so a nearby
         # small gain doesn't always beat a slightly further large one.
@@ -388,12 +379,22 @@ class ExplorerAgent(Agent):
             return look_gains(self.belief, self.size, self.cell_values(), self.vision)
         return self._gain_tracker.gains(self.belief.grid, self.last_seen, self.stats.ticks)
 
+    def _on_map(self, pose: Pose) -> Pose:
+        """``pose`` moved the least needed for the body to fit the map: where
+        to look up per-pose values (gains, planning) for it.
+
+        The believed pose, and a plan's next pose from it, can be off the map
+        after localization failures, which the agent doesn't notice; such a
+        pose is treated as the nearest one on the map."""
+        return clamp_pose(pose, self.size, self.belief.width, self.belief.height)
+
     # ---------------------------------------------------------------- decide
     def decide(self) -> Action:
         p = self.believed_pose
         # Standing somewhere is as good as observing it: it's empty (if the
         # goal were here the run would be over, so a goal believed here moved).
-        self.last_seen[p.y : p.y + self.size, p.x : p.x + self.size] = self.stats.ticks
+        # Only the part of the believed body on the map counts.
+        self.last_seen[window(self.last_seen.shape, p.x, p.y, self.size, self.size)] = self.stats.ticks
         footprint = self.belief.region(p.x, p.y, self.size, self.size)
         if (footprint != Cell.EMPTY).any():
             if (footprint == Cell.GOAL).any():
@@ -417,7 +418,8 @@ class ExplorerAgent(Agent):
                 gains = self.gains()
 
         if len(self.plan) == 0:
-            if gains is not None and gains[:, p.y, p.x].max() > 0:
+            here = self._on_map(p)
+            if gains is not None and gains[:, here.y, here.x].max() > 0:
                 # The best place to look from is right here.
                 return self._act(Move.WAIT, gains)
             self.status = AgentStatus.STUCK
@@ -432,7 +434,7 @@ class ExplorerAgent(Agent):
         return self._act(move, gains)
 
     def _act(self, move: Move, gains: np.ndarray | None) -> Action:
-        nxt = self.believed_pose.apply(move)
+        nxt = self._on_map(self.believed_pose.apply(move))
         if gains is None:
             look = nxt.heading
         else:
@@ -459,11 +461,10 @@ class ExplorerAgent(Agent):
         self.stats.replans += 1
         self.needs_replan = False
         result = None
+        start = self._on_map(self.believed_pose)
         if (self.belief.grid == Cell.GOAL).any():
             self.mode = Mode.GO_TO_GOAL
-            result = plan_path(
-                self.belief, self.believed_pose, self.power_config, self.size, self.blocking
-            )
+            result = plan_path(self.belief, start, self.power_config, self.size, self.blocking)
         if result is None:
             # No goal seen yet, or the belief says it can't be reached.
             self.mode = Mode.EXPLORE
@@ -471,16 +472,15 @@ class ExplorerAgent(Agent):
                 gains = self.gains()
             best = gains.max(axis=0)
             result = plan_exploration(
-                self.belief, self.believed_pose, self.power_config, best, self.size, self.cost_offset
+                self.belief, start, self.power_config, best, self.size, self.cost_offset
             )
-            if result is not None:
-                target = result[1][-1] if result[1] else self.believed_pose
-                self._target_gain = float(best[target.y, target.x])
         if result is None:
             self.plan, self._path, self.target = deque(), deque(), None
-        else:
-            self.plan, self._path = deque(result[0]), deque(result[1])
-            self.target = result[1][-1] if result[1] else self.believed_pose
+            return
+        self.plan, self._path = deque(result[0]), deque(result[1])
+        self.target = result[1][-1] if result[1] else start
+        if self.mode is Mode.EXPLORE:
+            self._target_gain = float(best[self.target.y, self.target.x])
 
     def path_valid(self) -> bool:
         blocking = list(self.blocking)

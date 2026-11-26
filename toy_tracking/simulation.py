@@ -290,8 +290,7 @@ class Simulation:
                     self._enter(agent, target)
 
         # The agent knows how it moved, so its believed pose follows its true
-        # one (off by its position error, kept on the map).
-        agent.keep_belief_on_map(env.width, env.height)
+        # one, off by its position error (which the map's edges don't change).
         self._lose_localization(agent)
         if slip is not None and agent.pose != start.apply(move):
             agent.on_moved()  # it noticed the slip: its plan started elsewhere
@@ -346,21 +345,15 @@ class Simulation:
 
     def _lose_localization(self, agent: Agent) -> None:
         """With the agent's ``localization_failure_prob``, move its believed
-        position a cell further off, in a random direction that keeps its
-        believed body on the map."""
+        position a cell further off, in a random direction. The believed body
+        may end up off the map."""
         p = agent.motion.localization_failure_prob
         if p == 0 or self.motion_rng.random() >= p:
             return
-        env, b, s = self.environment, agent.believed_pose, agent.size
-        options = [
-            (b.x + dx, b.y + dy)
-            for dx, dy in (h.delta for h in Heading)
-            if 0 <= b.x + dx <= env.width - s and 0 <= b.y + dy <= env.height - s
-        ]
-        if options:
-            x, y = options[int(self.motion_rng.integers(len(options)))]
-            agent.position_error = (x - agent.pose.x, y - agent.pose.y)
-            agent.stats.localization_failures += 1
+        dx, dy = Heading(int(self.motion_rng.integers(4))).delta
+        ex, ey = agent.position_error
+        agent.position_error = (ex + dx, ey + dy)
+        agent.stats.localization_failures += 1
 
     def to_agent(self, agent: Agent, observation: Observation) -> Observation:
         """``observation`` (of true cells) as the agent perceives it: moved

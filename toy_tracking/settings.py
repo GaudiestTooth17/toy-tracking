@@ -278,7 +278,7 @@ def _switch_map(sim: Simulation, config: ScenarioConfig, prepared: _PreparedMap,
     for agent, pose in zip(sim.agents, prepared.poses):
         if (pose.x, pose.y) != (agent.pose.x, agent.pose.y):
             say(f"{agent.name} moved from ({agent.pose.x}, {agent.pose.y}) to ({pose.x}, {pose.y}): a wall was in the way")
-            agent.move_to(pose, prepared.world.width, prepared.world.height)
+            agent.move_to(pose)
         sim.sense_footprint(agent)
         if agent.active and prepared.world.overlaps_goal(pose.x, pose.y, agent.size):
             agent.status = AgentStatus.REACHED_GOAL
