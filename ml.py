@@ -5,12 +5,25 @@ import csv
 import itertools as it
 
 from sklearn.decomposition import PCA
+from sklearn.linear_model import LogisticRegression
 from sklearn.manifold import TSNE
 from sklearn.preprocessing import StandardScaler
+from tqdm import tqdm
 import matplotlib.pyplot as plt
 import numpy as np
 
 from toy_tracking.dataset import load_dataset, read_tick_csv, tick_log_header
+
+
+DATASETS = {
+    'colossal-cave': ('per_run_colossal-cave-adventure.bmp_seed1.csv',
+                      'per_tick_colossal-cave-adventure.bmp_seed1.csv'),
+    'labyrinth': ('per_run_labyrinth.bmp_seed1.csv', 'per_tick_labyrinth.bmp_seed1.csv'),
+    'warren': ('per_run_warren.bmp_seed1.csv', 'per_tick_warren.bmp_seed1.csv'),
+    'big': ('per_run_big.bmp_seed1.csv', 'per_tick_big.bmp_seed1.csv'),
+}
+# RNG = np.random.default_rng(42)
+# KERNELS = RNG.uniform(-1, 1, size=(100, 10))
 
 
 def load_tick_runs(
@@ -123,35 +136,64 @@ def load_run_summaries(
 
 
 def get_data_for_training(tick_range: tuple[int, int],
-                          process_time_series: Callable[[dict[str, int], np.ndarray], np.ndarray]):
+                          process_time_series: Callable[[dict[str, int], np.ndarray], np.ndarray],
+                          which):
     run_hdr, run_data, run_categories = load_run_summaries(
-        'per_run_colossal-cave-adventure.bmp_seed0.csv', ['run', 'status']
+        DATASETS[which][0], ['run', 'status']
     )
-    tick_hdr, tick_data = load_tick_runs('per_tick_colossal-cave-adventure.bmp_seed0.csv')
+    tick_hdr, tick_data = load_tick_runs(DATASETS[which][1])
     relevant_rows = tick_data[(tick_data[:, tick_hdr['tick']] >= tick_range[0]) &
                               (tick_data[:, tick_hdr['tick']] < tick_range[1])]
-    runs_to_keep = run_data[np.isin(run_data[:, run_hdr['run']], relevant_rows[:, tick_hdr['run']])]
+    statistics_cols = ~np.isin(np.arange(len(tick_hdr)),
+                               [tick_hdr['run'], tick_hdr['tick'], tick_hdr['agent']])
+    runs_to_keep = run_data[
+        np.isin(run_data[:, run_hdr['run']], relevant_rows[:, tick_hdr['run']])
+    ]
 
     processed_time_series = []
     for run, status in runs_to_keep:
         mask = relevant_rows[:, tick_hdr['run']] == run
-        processed_time_series.append(process_time_series(tick_hdr, relevant_rows[mask]))
+        processed = process_time_series(tick_hdr, relevant_rows[mask][:, statistics_cols])
+        processed_time_series.append(processed)
 
-    return np.array(processed_time_series), run_data[:, run_hdr['status']]
+    return np.array(processed_time_series), runs_to_keep[:, run_hdr['status']]
 
 
 def get_elementary_statistics_from_time_series(hdr, series):
     """
     Can be used as the process_time_series argment for get_data_for_training
     """
-    if len(series.shape) == 1 or series.shape[1] == 1:
-        raise ValueError('series must be 2 dimensional')
-    return np.array([[np.min(column), np.max(column), np.mean(column), np.var(column, ddof=1)]
+    # if len(series.shape) == 1 or series.shape[0] == 1:
+    #     raise ValueError('series must be 2 dimensional')
+    # print(f'{series.shape=}')
+    ddof = len(series) != 1
+    return np.array([[np.min(column), np.max(column), np.mean(column), np.var(column, ddof=ddof)]
                      for column in series.T]).flatten()
 
 
 def main():
-    X, Y = get_data_for_training((50, 100), get_elementary_statistics_from_time_series)
+    # tick_bounds = [(50, 100), (100, 150), (150, 200), (200, 250)]
+    tick_bounds = [(50, 100), (50, 150), (50, 200), (50, 250)]  # works better than just taking 50 ticks at a time
+    training = 'warren'
+    all_datasets = set(DATASETS.keys())
+    for tick_bound in tick_bounds:
+        X, y = get_data_for_training(tick_bound, get_elementary_statistics_from_time_series,
+                                     training)
+        clf = LogisticRegression(random_state=0, max_iter=1000)
+        clf.fit(X, y)
+        def most_common_guess_score(labels):
+            s = labels.mean()
+            if s < .5:
+                s = 1 - s
+            return s
+        print(f'Bound: {tick_bound}, Score: {clf.score(X, y):.4f}, Random guess score: {most_common_guess_score(y):.4f}')
+        print('Validation sets')
+        for validation in all_datasets - {training}:
+            val_X, val_y = get_data_for_training(tick_bound,
+                                                 get_elementary_statistics_from_time_series,
+                                                 validation)
+            print(f'{validation} Score: {clf.score(val_X, val_y):.4f}, Random validation guess: {most_common_guess_score(val_y):.4f}')
+        print()
 
 
 
@@ -160,9 +202,9 @@ def view_projection_of_data():
     I wrote this to check for obvious patterns in the data, but none turned up
     """
     run_hdr, run_data, run_categories = load_run_summaries(
-        'per_run_colossal-cave-adventure.bmp_seed0.csv', ['run', 'status']
+        DATASETS['labyrinth'][0], ['run', 'status']
     )
-    tick_hdr, tick_data = load_tick_runs('per_tick_colossal-cave-adventure.bmp_seed0.csv')
+    tick_hdr, tick_data = load_tick_runs(DATASETS['labyrinth'][1])
     relevant_rows = tick_data[tick_data[:, tick_hdr['tick']] == 50]
     meta_data_cols = np.isin(np.arange(len(tick_hdr)),
                              [tick_hdr['run'], tick_hdr['tick'], tick_hdr['agent']])

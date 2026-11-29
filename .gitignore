@@ -16,3 +16,4 @@ venv/
 # Personal notes
 next-changes.md
 tags
+*.csv
