@@ -1,18 +1,23 @@
 from collections.abc import Sequence
+from collections import defaultdict
 from pathlib import Path
 from typing import Callable
 import csv
 import itertools as it
 
+from joblib import Parallel, delayed
 from sklearn.decomposition import PCA
-from sklearn.linear_model import LogisticRegression
+from sklearn.linear_model import LogisticRegression, SGDClassifier
 from sklearn.manifold import TSNE
+from sklearn.metrics import hinge_loss, log_loss, mean_squared_error, mean_absolute_error
 from sklearn.preprocessing import StandardScaler
+from scipy.special import expit
 from tqdm import tqdm
 import matplotlib.pyplot as plt
 import numpy as np
 
 from toy_tracking.dataset import load_dataset, read_tick_csv, tick_log_header
+from toy_tracking.agent import AgentStatus
 
 
 DATASETS = {
@@ -110,8 +115,8 @@ def load_run_summaries(
         wanted = [c for c in header if c not in RUN_SUMMARY_TEXT_COLUMNS]
     else:
         wanted = list(columns)
-    missing = sorted(set(wanted) - set(header))
-    if missing:
+    missing = set(wanted) - set(header)
+    if len(missing) > 0:
         raise ValueError(f"Not in the per-run log: {', '.join(missing)}")
 
     data = np.empty((len(rows), len(wanted)), dtype=dtype)
@@ -128,7 +133,8 @@ def load_run_summaries(
                 values = [float(c) if c != "" else np.nan for c in cells]
             except ValueError:
                 labels = list(dict.fromkeys(c for c in cells if c != ""))
-                code = {c: k for k, c in enumerate(labels)}
+                code = {c: k for k, c in enumerate(labels)} if name != 'status' else\
+                        {k: AgentStatus.integer_value(AgentStatus(k)) for k in labels}
                 values = [code.get(c, np.nan) for c in cells]
                 categories[name] = labels
         data[:, j] = values
@@ -163,38 +169,105 @@ def get_elementary_statistics_from_time_series(hdr, series):
     """
     Can be used as the process_time_series argment for get_data_for_training
     """
-    # if len(series.shape) == 1 or series.shape[0] == 1:
-    #     raise ValueError('series must be 2 dimensional')
-    # print(f'{series.shape=}')
     ddof = len(series) != 1
     return np.array([[np.min(column), np.max(column), np.mean(column), np.var(column, ddof=ddof)]
                      for column in series.T]).flatten()
 
 
-def main():
-    # tick_bounds = [(50, 100), (100, 150), (150, 200), (200, 250)]
-    tick_bounds = [(50, 100), (50, 150), (50, 200), (50, 250)]  # works better than just taking 50 ticks at a time
-    training = 'warren'
-    all_datasets = set(DATASETS.keys())
-    for tick_bound in tick_bounds:
-        X, y = get_data_for_training(tick_bound, get_elementary_statistics_from_time_series,
-                                     training)
-        clf = LogisticRegression(random_state=0, max_iter=1000)
-        clf.fit(X, y)
-        def most_common_guess_score(labels):
-            s = labels.mean()
-            if s < .5:
-                s = 1 - s
-            return s
-        print(f'Bound: {tick_bound}, Score: {clf.score(X, y):.4f}, Random guess score: {most_common_guess_score(y):.4f}')
-        print('Validation sets')
-        for validation in all_datasets - {training}:
-            val_X, val_y = get_data_for_training(tick_bound,
-                                                 get_elementary_statistics_from_time_series,
-                                                 validation)
-            print(f'{validation} Score: {clf.score(val_X, val_y):.4f}, Random validation guess: {most_common_guess_score(val_y):.4f}')
-        print()
+def get_min_max_from_time_series(hdr, series):
+    """
+    Can be used as the process_time_series argment for get_data_for_training
+    """
+    return np.array([[np.min(column), np.max(column)] for column in series.T]).flatten()
 
+
+def get_mean_from_time_series(hdr, series):
+    """
+    Can be used as the process_time_series argment for get_data_for_training
+    """
+    return np.array([np.mean(column) for column in series.T])
+
+
+def main():
+    def most_common_guess_score(labels):
+        s = labels.mean()
+        if s < .5:
+            s = 1 - s
+        return s
+
+    tick_lb = 50
+    tick_ubs = [100, 150, 200, 250, 300]
+    all_datasets = set(DATASETS.keys())
+
+    # process_time_series = get_elementary_statistics_from_time_series
+    # process_time_series = get_min_max_from_time_series
+    process_time_series = get_mean_from_time_series
+    dataset_cache = {}
+    def get_cached_data(tick_bound, name):
+        k = tick_bound, name
+        if k not in dataset_cache:
+            dataset = get_data_for_training(tick_bound, process_time_series, name)
+            dataset_cache[k] = dataset
+        return dataset_cache[k]
+
+    def do_analysis(training):
+        training_scores = []
+        majority_vote_scores = []
+        validation_scores = defaultdict(list)
+        validation_maj_vote_scores = defaultdict(list)
+        for tick_ub in tick_ubs:
+            tick_bound = (tick_lb, tick_ub)
+            X, y = get_cached_data(tick_bound, training)
+            clf = LogisticRegression(random_state=0, max_iter=1000)
+            # clf = SGDClassifier(loss='log_loss', random_state=0, max_iter=1000)
+            clf.fit(X, y)
+            training_scores.append(clf.score(X, y))
+            majority_vote_scores.append(most_common_guess_score(y))
+
+            for validation in all_datasets - {training}:
+                val_X, val_y = get_cached_data(tick_bound, validation)
+                validation_scores[validation].append(clf.score(val_X, val_y))
+                validation_maj_vote_scores[validation].append(most_common_guess_score(val_y))
+
+            # plot_error_contours(clf, hinge_loss, X, y)
+
+        fig, (training_ax, validation_ax) = plt.subplots(1, 2, figsize=(12, 6))
+        p = training_ax.plot(tick_ubs, training_scores, label='Training Accuracy')
+        training_ax.plot(tick_ubs, majority_vote_scores,
+                         linestyle='dashed', c=p[0].get_color(), label='Majority Vote Accuracy')
+        training_ax.legend()
+        training_ax.set_ylim(0, 1)
+        for validation in all_datasets - {training}:
+            p = validation_ax.plot(tick_ubs, validation_scores[validation],
+                                   label=f'Accuracy on {validation}')
+            validation_ax.plot(tick_ubs, validation_maj_vote_scores[validation],
+                               linestyle='dashed', c=p[0].get_color(),
+                               label=f'Majority vote accuracy on {validation}')
+        validation_ax.legend()
+        validation_ax.set_ylim(0, 1)
+        fig.suptitle(f'Training Set "{training}"')
+        plt.savefig(f'training-on-{training}.png', dpi=600)
+        plt.close(fig)
+
+    # Parallel(n_jobs=4)(delayed(do_analysis)(training) for training in all_datasets)
+    for training in tqdm(all_datasets):
+        do_analysis(training)
+
+
+def plot_error_contours(clf, loss, X, y):
+    coeff_deltas = np.linspace(-10, 10, 31)
+    coeffs = clf.coef_
+    for i, j in it.combinations(range(coeffs.shape[1]), r=2):
+        experiment_coeffs = np.copy(coeffs)
+        losses = np.empty((len(coeff_deltas), len(coeff_deltas)))
+        coeffs_i = experiment_coeffs[i] + coeff_deltas
+        coeffs_j = experiment_coeffs[j] + coeff_deltas
+        for (ii, ci), (jj, cj) in it.product(enumerate(coeffs_i), enumerate(coeffs_j)):
+            experiment_coeffs[i] = ci
+            experiment_coeffs[j] = cj
+            clf.coef_ = experiment_coeffs
+            f = clf.decision_function(X)
+            losses[ii, jj] = loss(y, f)
 
 
 def view_projection_of_data():

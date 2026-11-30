@@ -131,7 +131,15 @@ Profiled one chain build from the spawn (1, 1). Expected hitting time from there
 - Follow-up (2026-11-16): moved the checks and matrix assembly out of the per-state loop (bulk numpy checks, edge list precomputed in the constructor). Building P went from 206 ms to 14 ms with an identical matrix; a full chain is now about 136 ms, most of it the spsolve.
 
 # ML Notes
-PCA and TSNE didn't turn up any obvious clusters. I tried by looking at ticks 50 and 500. I think I need to start aggregating multiple ticks of data together. I came up with a list of simple metrics to calculate about the time series of alignment trackers using LogisticRegression. Training on data from one map generalizes well to the other maps except for warren. That one generalizes very poorly to the others. Actually, it's so bad that it makes me wonder if I'm loading in the labels backwards for that map somehow.
+PCA and TSNE didn't turn up any obvious clusters. I tried by looking at ticks 50 and 500. I think I need to start aggregating multiple ticks of data together.
+
+I came up with a list of simple metrics to calculate about the time series of alignment trackers using LogisticRegression. Training on data from one map generalizes well to the other maps except for warren. That one generalizes very poorly to the others. Actually, it's so bad that it makes me wonder if I'm loading in the labels backwards for that map somehow. UPDATE: I wasn't reading them out of order, but the integer label was a function of the order the text labels appeared in. That is fixed now. Things still typically generalize well, but not as well as I would hope and warren is still hard to generalize to and from.
+
+SGDClassifier with hinge loss is crap. Log loss seems decent.
+
+## 30 Nov 2026
+I've been doing some experiments using the LogisticRegression classifier and changing the preprocessing step. It looks like the gains from adding mean and variance on top of min max stats for each column are very modest.
+
 
 # TODO
 - Add another agent with minimal communication

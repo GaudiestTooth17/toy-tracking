@@ -68,10 +68,21 @@ class Action:
 
 
 class AgentStatus(Enum):
-    ACTIVE = "active"
-    REACHED_GOAL = "reached_goal"
     OUT_OF_POWER = "out_of_power"
+    REACHED_GOAL = "reached_goal"
+    ACTIVE = "active"
     STUCK = "stuck"
+
+    @staticmethod
+    def integer_value(agent_status: AgentStatus) -> int:
+        match agent_status:
+            case AgentStatus.OUT_OF_POWER:
+                return 0
+            case AgentStatus.REACHED_GOAL:
+                return 1
+            case AgentStatus.STUCK:
+                return 0
+        raise ValueError('integer_value not defined for ACTIVE')
 
 
 @dataclass(frozen=True)
