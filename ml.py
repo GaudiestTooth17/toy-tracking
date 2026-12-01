@@ -4,14 +4,16 @@ from pathlib import Path
 from typing import Callable
 import csv
 import itertools as it
+import sys
 
 from joblib import Parallel, delayed
+from scipy.special import expit
 from sklearn.decomposition import PCA
 from sklearn.linear_model import LogisticRegression, SGDClassifier
 from sklearn.manifold import TSNE
 from sklearn.metrics import hinge_loss, log_loss, mean_squared_error, mean_absolute_error
 from sklearn.preprocessing import StandardScaler
-from scipy.special import expit
+from sktime.classification.kernel_based import RocketClassifier
 from tqdm import tqdm
 import matplotlib.pyplot as plt
 import numpy as np
@@ -20,12 +22,31 @@ from toy_tracking.dataset import load_dataset, read_tick_csv, tick_log_header
 from toy_tracking.agent import AgentStatus
 
 
-DATASETS = {
+TRAINING_DATASETS = {
     'colossal-cave': ('per_run_colossal-cave-adventure.bmp_seed1.csv',
                       'per_tick_colossal-cave-adventure.bmp_seed1.csv'),
     'labyrinth': ('per_run_labyrinth.bmp_seed1.csv', 'per_tick_labyrinth.bmp_seed1.csv'),
     'warren': ('per_run_warren.bmp_seed1.csv', 'per_tick_warren.bmp_seed1.csv'),
     'big': ('per_run_big.bmp_seed1.csv', 'per_tick_big.bmp_seed1.csv'),
+}
+TESTING_DATASETS = {
+    'colossal-cave': ('per_run_colossal-cave-adventure.bmp_seed0.csv',
+                      'per_tick_colossal-cave-adventure.bmp_seed0.csv'),
+    'labyrinth': ('per_run_labyrinth.bmp_seed0.csv', 'per_tick_labyrinth.bmp_seed0.csv'),
+    'warren': ('per_run_warren.bmp_seed0.csv', 'per_tick_warren.bmp_seed0.csv'),
+    'big': ('per_run_big.bmp_seed0.csv', 'per_tick_big.bmp_seed0.csv'),
+}
+MAPS = {
+    'colossal-cave': 'maps/colossal-cave-adventure.bmp',
+    'labyrinth': 'maps/labyrinth.bmp',
+    'warren': 'maps/warren.bmp',
+    'big': 'maps/big.bmp',
+}
+COLORS = {
+    'colossal-cave': 'orange',
+    'labyrinth': 'green',
+    'warren': 'red',
+    'big': 'blue',
 }
 # RNG = np.random.default_rng(42)
 # KERNELS = RNG.uniform(-1, 1, size=(100, 10))
@@ -141,13 +162,14 @@ def load_run_summaries(
     return wanted, data, categories
 
 
-def get_data_for_training(tick_range: tuple[int, int],
-                          process_time_series: Callable[[dict[str, int], np.ndarray], np.ndarray],
-                          which):
+def load_data_from_disk(tick_range: tuple[int, int],
+                        process_time_series: Callable[[dict[str, int], np.ndarray], np.ndarray],
+                        which: str, for_testing: bool):
+    dataset = TESTING_DATASETS if for_testing else TRAINING_DATASETS
     run_hdr, run_data, run_categories = load_run_summaries(
-        DATASETS[which][0], ['run', 'status']
+        dataset[which][0], ['run', 'status']
     )
-    tick_hdr, tick_data = load_tick_runs(DATASETS[which][1])
+    tick_hdr, tick_data = load_tick_runs(dataset[which][1])
     relevant_rows = tick_data[(tick_data[:, tick_hdr['tick']] >= tick_range[0]) &
                               (tick_data[:, tick_hdr['tick']] < tick_range[1])]
     statistics_cols = ~np.isin(np.arange(len(tick_hdr)),
@@ -167,7 +189,7 @@ def get_data_for_training(tick_range: tuple[int, int],
 
 def get_elementary_statistics_from_time_series(hdr, series):
     """
-    Can be used as the process_time_series argment for get_data_for_training
+    Can be used as the process_time_series argment for load_data_from_disk
     """
     ddof = len(series) != 1
     return np.array([[np.min(column), np.max(column), np.mean(column), np.var(column, ddof=ddof)]
@@ -176,16 +198,23 @@ def get_elementary_statistics_from_time_series(hdr, series):
 
 def get_min_max_from_time_series(hdr, series):
     """
-    Can be used as the process_time_series argment for get_data_for_training
+    Can be used as the process_time_series argment for load_data_from_disk
     """
     return np.array([[np.min(column), np.max(column)] for column in series.T]).flatten()
 
 
 def get_mean_from_time_series(hdr, series):
     """
-    Can be used as the process_time_series argment for get_data_for_training
+    Can be used as the process_time_series argment for load_data_from_disk
     """
     return np.array([np.mean(column) for column in series.T])
+
+
+def get_var_from_time_series(hdr, series):
+    """
+    Can be used as the process_time_series argment for load_data_from_disk
+    """
+    return np.array([np.var(column) for column in series.T])
 
 
 def main():
@@ -197,16 +226,19 @@ def main():
 
     tick_lb = 50
     tick_ubs = [100, 150, 200, 250, 300]
-    all_datasets = set(DATASETS.keys())
+    all_datasets = sorted(TRAINING_DATASETS.keys())
 
-    # process_time_series = get_elementary_statistics_from_time_series
-    # process_time_series = get_min_max_from_time_series
-    process_time_series = get_mean_from_time_series
+    process_time_series = {
+        'elementary': get_elementary_statistics_from_time_series,
+        'minmax': get_min_max_from_time_series,
+        'mean': get_mean_from_time_series,
+        'var': get_var_from_time_series,
+    }[sys.argv[1]]
     dataset_cache = {}
-    def get_cached_data(tick_bound, name):
-        k = tick_bound, name
+    def get_cached_data(tick_bound, name, for_testing):
+        k = tick_bound, name, for_testing
         if k not in dataset_cache:
-            dataset = get_data_for_training(tick_bound, process_time_series, name)
+            dataset = load_data_from_disk(tick_bound, process_time_series, name, for_testing)
             dataset_cache[k] = dataset
         return dataset_cache[k]
 
@@ -214,42 +246,59 @@ def main():
         training_scores = []
         majority_vote_scores = []
         validation_scores = defaultdict(list)
+        testing_scores = defaultdict(list)
         validation_maj_vote_scores = defaultdict(list)
+        testing_maj_vote_scores = defaultdict(list)
         for tick_ub in tick_ubs:
             tick_bound = (tick_lb, tick_ub)
-            X, y = get_cached_data(tick_bound, training)
+            X, y = get_cached_data(tick_bound, training, False)
             clf = LogisticRegression(random_state=0, max_iter=1000)
             # clf = SGDClassifier(loss='log_loss', random_state=0, max_iter=1000)
             clf.fit(X, y)
             training_scores.append(clf.score(X, y))
             majority_vote_scores.append(most_common_guess_score(y))
 
-            for validation in all_datasets - {training}:
-                val_X, val_y = get_cached_data(tick_bound, validation)
-                validation_scores[validation].append(clf.score(val_X, val_y))
-                validation_maj_vote_scores[validation].append(most_common_guess_score(val_y))
+            for map_name in all_datasets:
+                if map_name != training:
+                    val_X, val_y = get_cached_data(tick_bound, map_name, False)
+                    validation_scores[map_name].append(clf.score(val_X, val_y))
+                    validation_maj_vote_scores[map_name].append(most_common_guess_score(val_y))
+                test_X, test_y = get_cached_data(tick_bound, map_name, True)
+                testing_scores[map_name].append(clf.score(test_X, test_y))
+                testing_maj_vote_scores[map_name].append(most_common_guess_score(test_y))
 
             # plot_error_contours(clf, hinge_loss, X, y)
 
-        fig, (training_ax, validation_ax) = plt.subplots(1, 2, figsize=(12, 6))
-        p = training_ax.plot(tick_ubs, training_scores, label='Training Accuracy')
+        fig, ((training_ax, validation_ax), (testing_ax, map_ax)) = plt.subplots(2, 2, figsize=(12, 12))
+        training_ax.plot(tick_ubs, training_scores, label='Training Accuracy', c=COLORS[training])
         training_ax.plot(tick_ubs, majority_vote_scores,
-                         linestyle='dashed', c=p[0].get_color(), label='Majority Vote Accuracy')
+                         linestyle='dashed', c=COLORS[training], label='Majority Vote Accuracy')
         training_ax.legend()
         training_ax.set_ylim(0, 1)
-        for validation in all_datasets - {training}:
-            p = validation_ax.plot(tick_ubs, validation_scores[validation],
-                                   label=f'Accuracy on {validation}')
-            validation_ax.plot(tick_ubs, validation_maj_vote_scores[validation],
-                               linestyle='dashed', c=p[0].get_color(),
-                               label=f'Majority vote accuracy on {validation}')
+        for map_name in all_datasets:
+            if map_name != training:
+                validation_ax.plot(tick_ubs, validation_scores[map_name], label=f'Accuracy on {map_name}',
+                                   c=COLORS[map_name])
+                validation_ax.plot(tick_ubs, validation_maj_vote_scores[map_name],
+                                   linestyle='dashed', c=COLORS[map_name],
+                                   label=f'Majority vote accuracy on {map_name}')
+            testing_ax.plot(tick_ubs, testing_scores[map_name], label=f'Accuracy on {map_name}',
+                            c=COLORS[map_name])
+            testing_ax.plot(tick_ubs, testing_maj_vote_scores[map_name],
+                            linestyle='dashed', c=COLORS[map_name],
+                            label=f'Majority vote accuracy on {map_name}')
+            map_ax.imshow(plt.imread(MAPS[training]))
+            
+
         validation_ax.legend()
         validation_ax.set_ylim(0, 1)
+        testing_ax.legend()
+        testing_ax.set_ylim(0, 1)
+        testing_ax.set_title('Tests on the same maps with a different seed')
         fig.suptitle(f'Training Set "{training}"')
         plt.savefig(f'training-on-{training}.png', dpi=600)
         plt.close(fig)
 
-    # Parallel(n_jobs=4)(delayed(do_analysis)(training) for training in all_datasets)
     for training in tqdm(all_datasets):
         do_analysis(training)
 
@@ -275,9 +324,9 @@ def view_projection_of_data():
     I wrote this to check for obvious patterns in the data, but none turned up
     """
     run_hdr, run_data, run_categories = load_run_summaries(
-        DATASETS['labyrinth'][0], ['run', 'status']
+        TRAINING_DATASETS['labyrinth'][0], ['run', 'status']
     )
-    tick_hdr, tick_data = load_tick_runs(DATASETS['labyrinth'][1])
+    tick_hdr, tick_data = load_tick_runs(TRAINING_DATASETS['labyrinth'][1])
     relevant_rows = tick_data[tick_data[:, tick_hdr['tick']] == 50]
     meta_data_cols = np.isin(np.arange(len(tick_hdr)),
                              [tick_hdr['run'], tick_hdr['tick'], tick_hdr['agent']])
