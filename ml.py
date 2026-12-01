@@ -1,22 +1,28 @@
 from collections.abc import Sequence
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable
 import csv
 import itertools as it
 import sys
+import threading
 
 from joblib import Parallel, delayed
 from scipy.special import expit
 from sklearn.decomposition import PCA
-from sklearn.linear_model import LogisticRegression, SGDClassifier
+from sklearn.linear_model import LogisticRegression, SGDClassifier, RidgeClassifierCV
 from sklearn.manifold import TSNE
 from sklearn.metrics import hinge_loss, log_loss, mean_squared_error, mean_absolute_error
 from sklearn.preprocessing import StandardScaler
 from sktime.classification.kernel_based import RocketClassifier
+from sktime.pipeline import make_pipeline
+from sktime.transformations.panel.padder import PaddingTransformer
+from sktime.transformations.panel.rocket import MiniRocketMultivariateVariable
 from tqdm import tqdm
 import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
 
 from toy_tracking.dataset import load_dataset, read_tick_csv, tick_log_header
 from toy_tracking.agent import AgentStatus
@@ -184,7 +190,16 @@ def load_data_from_disk(tick_range: tuple[int, int],
         processed = process_time_series(tick_hdr, relevant_rows[mask][:, statistics_cols])
         processed_time_series.append(processed)
 
-    return np.array(processed_time_series), runs_to_keep[:, run_hdr['status']]
+    if processed_time_series and processed_time_series[0].ndim == 1:
+        # Summary features (elementary, minmax, ...): a table for scikit-learn
+        processed_time_series = np.array(processed_time_series)
+    else:
+        # Time series (nothing, truncate9), which can differ in length: rows
+        # are ticks, columns are checkers. Always a list of DataFrames, even
+        # when the lengths match, as sktime reads a 3D array as (runs,
+        # checkers, ticks), the other way round.
+        processed_time_series = [pd.DataFrame(xs) for xs in processed_time_series]
+    return processed_time_series, runs_to_keep[:, run_hdr['status']]
 
 
 def get_elementary_statistics_from_time_series(hdr, series):
@@ -233,14 +248,19 @@ def main():
         'minmax': get_min_max_from_time_series,
         'mean': get_mean_from_time_series,
         'var': get_var_from_time_series,
+        'nothing': lambda hdr, series: series,
+        'truncate9': lambda hdr, series: series[-9:],
     }[sys.argv[1]]
+
+    cached_data_lock = threading.Lock()
     dataset_cache = {}
     def get_cached_data(tick_bound, name, for_testing):
-        k = tick_bound, name, for_testing
-        if k not in dataset_cache:
-            dataset = load_data_from_disk(tick_bound, process_time_series, name, for_testing)
-            dataset_cache[k] = dataset
-        return dataset_cache[k]
+        with cached_data_lock:
+            k = tick_bound, name, for_testing
+            if k not in dataset_cache:
+                dataset = load_data_from_disk(tick_bound, process_time_series, name, for_testing)
+                dataset_cache[k] = dataset
+            return dataset_cache[k]
 
     def do_analysis(training):
         training_scores = []
@@ -252,7 +272,11 @@ def main():
         for tick_ub in tick_ubs:
             tick_bound = (tick_lb, tick_ub)
             X, y = get_cached_data(tick_bound, training, False)
-            clf = LogisticRegression(random_state=0, max_iter=1000)
+            # clf = LogisticRegression(random_state=0, max_iter=1000)
+            clf = PaddingTransformer(pad_length=9, fill_value=0) * RocketClassifier(rocket_transform='minirocket', num_kernels=100)
+            # clf = make_pipeline(MiniRocketMultivariateVariable(num_kernels=10_000, random_state=0),
+            #                     StandardScaler(with_mean=False),
+            #                     RidgeClassifierCV(alphas=np.logspace(-3, 3, 10)),)
             # clf = SGDClassifier(loss='log_loss', random_state=0, max_iter=1000)
             clf.fit(X, y)
             training_scores.append(clf.score(X, y))
