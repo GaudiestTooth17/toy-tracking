@@ -3,6 +3,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable
+import argparse
 import csv
 import itertools as it
 import sys
@@ -232,7 +233,57 @@ def get_var_from_time_series(hdr, series):
     return np.array([np.var(column) for column in series.T])
 
 
+def calc_false_rates(clf, X, y):
+    y_pred = clf.predict(X)
+    predicted_positives = y_pred == 1
+
+    pps_numer = (y_pred[predicted_positives] != y[predicted_positives]).sum()
+    pps_denom = predicted_positives.sum()
+    if pps_numer == 0:
+        fpr = 0
+    elif pps_denom == 0:
+        fpr = 1
+    else:
+        fpr = pps_numer/pps_denom
+
+    pns_numer = (y_pred[~predicted_positives] != y[~predicted_positives]).sum()
+    pns_denom = (~predicted_positives).sum()
+    if pns_numer == 0:
+        fnr = 0
+    elif pns_denom == 0:
+        fnr = 1
+    else:
+        fnr = pns_numer/pns_denom
+
+    return fpr, fnr
+
+
 def main():
+    preprocessors = {
+        'elementary': get_elementary_statistics_from_time_series,
+        'minmax': get_min_max_from_time_series,
+        'mean': get_mean_from_time_series,
+        'var': get_var_from_time_series,
+        'nothing': lambda hdr, series: series,
+        'truncate9': lambda hdr, series: series[-9:],
+        'truncate32': lambda hdr, series: series[-32:],
+    }
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--preprocess', type=str, choices=list(preprocessors))
+    args = parser.parse_args()
+
+    def mk_clf():
+        if args.preprocess in {'elementary', 'minmax', 'mean', 'var'}:
+            return LogisticRegression(random_state=0, max_iter=1000)
+        elif args.preprocess == 'nothing' or 'truncate' in args.preprocess:
+            pad_length = None
+            if 'truncate' in args.preprocess:
+                pad_length = int(args.preprocess.replace('truncate', ''))
+            return PaddingTransformer(pad_length=pad_length, fill_value=0) *\
+                   RocketClassifier(rocket_transform='minirocket', num_kernels=100, n_jobs=4)
+        raise ValueError(f'Unexpected value {args.preprocess}')
+
     def most_common_guess_score(labels):
         s = labels.mean()
         if s < .5:
@@ -240,18 +291,11 @@ def main():
         return s
 
     tick_lb = 50
-    tick_ubs = [100, 150, 200, 250, 300]
+    # tick_ubs = [100, 150, 200, 250, 300]
+    tick_ubs = [100, 125, 150, 175, 200, 225, 250, 275, 300]
     all_datasets = sorted(TRAINING_DATASETS.keys())
 
-    process_time_series = {
-        'elementary': get_elementary_statistics_from_time_series,
-        'minmax': get_min_max_from_time_series,
-        'mean': get_mean_from_time_series,
-        'var': get_var_from_time_series,
-        'nothing': lambda hdr, series: series,
-        'truncate9': lambda hdr, series: series[-9:],
-    }[sys.argv[1]]
-
+    process_time_series = preprocessors[args.preprocess]
     cached_data_lock = threading.Lock()
     dataset_cache = {}
     def get_cached_data(tick_bound, name, for_testing):
@@ -263,20 +307,22 @@ def main():
             return dataset_cache[k]
 
     def do_analysis(training):
+        # TODO: Make sure error distribution is approx normally distributed
+        # TODO: check how well only using the progress checkers works
         training_scores = []
         majority_vote_scores = []
         validation_scores = defaultdict(list)
+        validation_false_positive_rate = defaultdict(list)
+        validation_false_negative_rate = defaultdict(list)
         testing_scores = defaultdict(list)
+        testing_false_positive_rate = defaultdict(list)
+        testing_false_negative_rate = defaultdict(list)
         validation_maj_vote_scores = defaultdict(list)
         testing_maj_vote_scores = defaultdict(list)
         for tick_ub in tick_ubs:
             tick_bound = (tick_lb, tick_ub)
             X, y = get_cached_data(tick_bound, training, False)
-            # clf = LogisticRegression(random_state=0, max_iter=1000)
-            clf = PaddingTransformer(pad_length=9, fill_value=0) * RocketClassifier(rocket_transform='minirocket', num_kernels=100)
-            # clf = make_pipeline(MiniRocketMultivariateVariable(num_kernels=10_000, random_state=0),
-            #                     StandardScaler(with_mean=False),
-            #                     RidgeClassifierCV(alphas=np.logspace(-3, 3, 10)),)
+            clf = mk_clf()
             # clf = SGDClassifier(loss='log_loss', random_state=0, max_iter=1000)
             clf.fit(X, y)
             training_scores.append(clf.score(X, y))
@@ -287,18 +333,36 @@ def main():
                     val_X, val_y = get_cached_data(tick_bound, map_name, False)
                     validation_scores[map_name].append(clf.score(val_X, val_y))
                     validation_maj_vote_scores[map_name].append(most_common_guess_score(val_y))
+
+                    fpr, fnr = calc_false_rates(clf, val_X, val_y)
+                    validation_false_positive_rate[map_name].append(fpr)
+                    validation_false_negative_rate[map_name].append(fnr)
+
                 test_X, test_y = get_cached_data(tick_bound, map_name, True)
                 testing_scores[map_name].append(clf.score(test_X, test_y))
                 testing_maj_vote_scores[map_name].append(most_common_guess_score(test_y))
 
+                fpr, fnr = calc_false_rates(clf, test_X, test_y)
+                testing_false_positive_rate[map_name].append(fpr)
+                testing_false_negative_rate[map_name].append(fnr)
+
             # plot_error_contours(clf, hinge_loss, X, y)
 
-        fig, ((training_ax, validation_ax), (testing_ax, map_ax)) = plt.subplots(2, 2, figsize=(12, 12))
+        fig, ((training_ax, val_mistake_rate_ax, validation_ax), (testing_ax, testing_mistake_rate_ax, map_ax)) =\
+            plt.subplots(2, 3, figsize=(24, 12))
+        for ax in [training_ax, val_mistake_rate_ax, validation_ax, testing_ax, testing_mistake_rate_ax]:
+            ax.set_xlabel(f'Upper Bound Ticks (lower bound is {tick_lb})')
+            ax.set_ylim(0, 1)
+        for ax in [training_ax, validation_ax, testing_ax]:
+            ax.set_ylabel('Model Accuracy')
+        for ax in [val_mistake_rate_ax, testing_mistake_rate_ax]:
+            ax.set_ylabel('Rate')
+
         training_ax.plot(tick_ubs, training_scores, label='Training Accuracy', c=COLORS[training])
         training_ax.plot(tick_ubs, majority_vote_scores,
                          linestyle='dashed', c=COLORS[training], label='Majority Vote Accuracy')
+        training_ax.set_title('Training')
         training_ax.legend()
-        training_ax.set_ylim(0, 1)
         for map_name in all_datasets:
             if map_name != training:
                 validation_ax.plot(tick_ubs, validation_scores[map_name], label=f'Accuracy on {map_name}',
@@ -306,25 +370,42 @@ def main():
                 validation_ax.plot(tick_ubs, validation_maj_vote_scores[map_name],
                                    linestyle='dashed', c=COLORS[map_name],
                                    label=f'Majority vote accuracy on {map_name}')
-            testing_ax.plot(tick_ubs, testing_scores[map_name], label=f'Accuracy on {map_name}',
-                            c=COLORS[map_name])
+                val_mistake_rate_ax.plot(tick_ubs, validation_false_positive_rate[map_name],
+                                         label=f'False Positive Rate on {map_name}',
+                                         c=COLORS[map_name], linestyle=(0, (1, 1)))
+                val_mistake_rate_ax.plot(tick_ubs, validation_false_negative_rate[map_name],
+                                         label=f'False Negative Rate on {map_name}',
+                                         c=COLORS[map_name], linestyle=(5, (10, 3)))
+
+            testing_ax.plot(tick_ubs, testing_scores[map_name], label=f'Accuracy on {map_name}', c=COLORS[map_name])
             testing_ax.plot(tick_ubs, testing_maj_vote_scores[map_name],
-                            linestyle='dashed', c=COLORS[map_name],
-                            label=f'Majority vote accuracy on {map_name}')
+                            linestyle='dashed', c=COLORS[map_name], label=f'Majority vote accuracy on {map_name}')
+            testing_mistake_rate_ax.plot(tick_ubs, testing_false_positive_rate[map_name],
+                                         label=f'False Positive Rate on {map_name}',
+                                         c=COLORS[map_name], linestyle=(0, (1, 1)))
+            testing_mistake_rate_ax.plot(tick_ubs, testing_false_negative_rate[map_name],
+                                         label=f'False Negative Rate on {map_name}',
+                                         c=COLORS[map_name], linestyle=(5, (10, 3)))
             map_ax.imshow(plt.imread(MAPS[training]))
-            
+            map_ax.set_title(f'Render of "{training}"')
 
         validation_ax.legend()
-        validation_ax.set_ylim(0, 1)
+        validation_ax.set_title('Validation Accuracy')
+        val_mistake_rate_ax.legend()
+        val_mistake_rate_ax.set_title('False Positive/Negative Rates on Validation Set')
         testing_ax.legend()
-        testing_ax.set_ylim(0, 1)
+        testing_mistake_rate_ax.legend()
+        testing_mistake_rate_ax.set_title('False Positive/Negative Rates on Testing Set')
         testing_ax.set_title('Tests on the same maps with a different seed')
         fig.suptitle(f'Training Set "{training}"')
         plt.savefig(f'training-on-{training}.png', dpi=600)
         plt.close(fig)
 
-    for training in tqdm(all_datasets):
-        do_analysis(training)
+    # for training in tqdm(all_datasets):
+    #     do_analysis(training)
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        ex.map(do_analysis, all_datasets)
 
 
 def plot_error_contours(clf, loss, X, y):
