@@ -31,6 +31,7 @@ import torch
 from toy_tracking.dataset import load_dataset, read_tick_csv, tick_log_header
 from toy_tracking.agent import AgentStatus
 
+AUTOENCODERS = {}
 TRAINING_DATASETS = {
     'colossal-cave': ('per_run_colossal-cave-adventure.bmp_seed1.csv',
                       'per_tick_colossal-cave-adventure.bmp_seed1.csv'),
@@ -65,7 +66,8 @@ def load_tick_runs(
     columns: Sequence[str] | None = None,
     dtype: type = np.float32,
 ) -> tuple[dict[str, int], np.ndarray]:
-    """Read a tick log saved by ``batch.py --ticks-out`` (CSV or NPZ) as one
+    """
+    Read a tick log saved by ``batch.py --ticks-out`` (CSV or NPZ) as one
     2D array, with a row per agent per tick per run. The returned header maps
     each column's name to its index, so ``data[:, header["tick"]]`` is the
     ``tick`` column. ``run`` is always kept, as column 0. Rows are in the
@@ -76,8 +78,9 @@ def load_tick_runs(
 
     - ``columns`` keeps only those columns (plus ``run``), such as
       ``["tick", "progress.exploration"]``.
-    - ``dtype=np.float32`` halves the memory, at about 7 significant digits.
-      Ticks stay exact up to 16,777,216.
+    - The default ``dtype=np.float32`` takes half the memory of float64, at
+      about 7 significant digits. Ticks stay exact up to 16,777,216. Pass
+      ``dtype=np.float64`` for full precision.
 
     A CSV is read with only the wanted columns and straight into ``dtype``.
     An NPZ's ``data`` array is loaded whole first, so its peak is the full
@@ -116,7 +119,7 @@ def load_run_summaries(
     path: str | Path,
     columns: Sequence[str] | None = None,
     dtype: type = np.float32,
-) -> tuple[dict[str, int], np.ndarray, dict[str, list[str]]]:
+) -> tuple[dict[str, int], np.ndarray]:
     """Read a per-run log saved by ``Dataset.save`` (``batch.py``'s CSV) as
     one array, with a row per agent per run and a column for each name in the
     returned header, ``run`` first. Use ``load_dataset`` instead for the
@@ -127,10 +130,13 @@ def load_run_summaries(
     - Numbers stay numbers, and empty cells (such as an assumption that
       never broke) are NaN.
     - ``True``/``False`` are 1 and 0.
-    - Other text, such as ``name``, ``status`` or ``config.heading``, is a
-      code: an index into that column's list in the returned dict, in the
-      order the values first appear. So ``name`` codes match the tick log's
-      ``agent`` indexes.
+    - ``status`` is coded by ``AgentStatus.integer_value``: 1 for
+      ``reached_goal``, 0 for ``out_of_power`` or ``stuck``, the same in
+      every file.
+    - Other text, such as ``name`` or ``config.heading``, is a code: 0 for
+      the first value to appear, 1 for the next new one, and so on. So
+      ``name`` codes match the tick log's ``agent`` indexes, but other codes
+      can differ between files.
 
     ``columns`` keeps only those columns (``run`` too if wanted). By
     default every column is kept except ``changes`` and ``config_changes``,
@@ -149,7 +155,6 @@ def load_run_summaries(
         raise ValueError(f"Not in the per-run log: {', '.join(missing)}")
 
     data = np.empty((len(rows), len(wanted)), dtype=dtype)
-    categories = {}
     wanted = {x: i for i, x in enumerate(wanted)}
     for name, j in wanted.items():
         i = header.index(name)
@@ -165,16 +170,16 @@ def load_run_summaries(
                 code = {c: k for k, c in enumerate(labels)} if name != 'status' else\
                         {k: AgentStatus.integer_value(AgentStatus(k)) for k in labels}
                 values = [code.get(c, np.nan) for c in cells]
-                categories[name] = labels
         data[:, j] = values
-    return wanted, data, categories
+    return wanted, data
 
 
 def load_data_from_disk(tick_range: tuple[int, int],
                         process_time_series: Callable[[dict[str, int], np.ndarray], np.ndarray],
-                        which: str, for_testing: bool):
+                        which: str, for_testing: bool,
+                        use_autoencoder: bool, training_map: str):
     dataset = TESTING_DATASETS if for_testing else TRAINING_DATASETS
-    run_hdr, run_data, run_categories = load_run_summaries(
+    run_hdr, run_data = load_run_summaries(
         dataset[which][0], ['run', 'status']
     )
     tick_hdr, tick_data = load_tick_runs(dataset[which][1])
@@ -185,6 +190,24 @@ def load_data_from_disk(tick_range: tuple[int, int],
     runs_to_keep = run_data[
         np.isin(run_data[:, run_hdr['run']], relevant_rows[:, tick_hdr['run']])
     ]
+
+    # NOTE: It is vital that the statistics columns all come after the metadata columns.
+    #       If this isn't the case, the hstack will break tick_hdr's indices
+    if use_autoencoder:
+        # need a new autoencoder from the current data since we are training on the current map
+        if which == training_map and not for_testing:
+            torch.manual_seed(67)
+            AUTOENCODERS[tick_range, training_map] =\
+                train_autoencoder(AE(relevant_rows[:, statistics_cols].shape[1]),
+                                  relevant_rows[:, statistics_cols], [],
+                                  # One autoencoder per map and tick range: name both, so
+                                  # each loss plot gets its own file.
+                                  name=f'{training_map}-ticks-{tick_range[0]}-{tick_range[1]}')
+        encoded_data = AUTOENCODERS[tick_range, training_map].encode(
+            torch.from_numpy(relevant_rows[:, statistics_cols])
+        ).numpy()
+        relevant_rows = np.hstack((relevant_rows[:, ~statistics_cols], encoded_data))
+        statistics_cols = statistics_cols[:relevant_rows.shape[1]]
 
     processed_time_series = []
     for run, status in runs_to_keep:
@@ -235,27 +258,20 @@ def get_var_from_time_series(hdr, series):
 
 
 def calc_false_rates(clf, X, y):
-    y_pred = clf.predict(X)
-    predicted_positives = y_pred == 1
+    """
+    - false positive rate: of the runs that failed, the share predicted to succeed, FP / (FP + TN)
+    - false negative rate: of the runs that succeeded, the share predicted to fail, FN / (FN + TP)
 
-    pps_numer = (y_pred[predicted_positives] != y[predicted_positives]).sum()
-    pps_denom = predicted_positives.sum()
-    if pps_numer == 0:
-        fpr = 0
-    elif pps_denom == 0:
-        fpr = 1
-    else:
-        fpr = pps_numer/pps_denom
-
-    pns_numer = (y_pred[~predicted_positives] != y[~predicted_positives]).sum()
-    pns_denom = (~predicted_positives).sum()
-    if pns_numer == 0:
-        fnr = 0
-    elif pns_denom == 0:
-        fnr = 1
-    else:
-        fnr = pns_numer/pns_denom
-
+    A rate is NaN when its class has no runs
+    """
+    actual = y == 1
+    predicted = clf.predict(X) == 1
+    fp = (predicted & ~actual).sum()
+    fn = (~predicted & actual).sum()
+    negatives = (~actual).sum()
+    positives = actual.sum()
+    fpr = fp / negatives if negatives > 0 else np.nan
+    fnr = fn / positives if positives > 0 else np.nan
     return fpr, fnr
 
 
@@ -270,29 +286,39 @@ class AE(torch.nn.Module):
         self.decoder = torch.nn.Sequential(torch.nn.Linear(latent_dim, hidden_dim), torch.nn.ReLU(),
                                            torch.nn.Linear(hidden_dim, hidden_dim), torch.nn.ReLU(),
                                            torch.nn.Linear(hidden_dim, in_dim))
+        # Identity until fitted. Buffers, not parameters: saved with the model
+        # and moved by .to(), but not trained.
+        self.register_buffer('mean', torch.zeros(in_dim))
+        self.register_buffer('std', torch.ones(in_dim))
+
+    def fit_standardization(self, data: np.ndarray) -> None:
+        data = np.asarray(data, dtype=np.float64)  # float32 sums lose precision
+        std = data.std(axis=0)
+        std[std == 0] = 1.0
+        self.mean.copy_(torch.from_numpy(data.mean(axis=0)))
+        self.std.copy_(torch.from_numpy(std))
+
+    def standardize(self, x):
+        return (x - self.mean) / self.std
+
+    def unstandardize(self, x):
+        return x * self.std + self.mean
 
     def forward(self, x):
-        encoded = self.encoder(x)
+        encoded = self.encoder(self.standardize(x))
         return self.decoder(encoded), encoded
 
     @torch.no_grad()
     def encode(self, x):
-        return self.encoder(x)
+        return self.encoder(self.standardize(x))
 
     @torch.no_grad()
     def reconstruct(self, x):
-        return self.decoder(self.encoder(x))
+        return self.unstandardize(self.decoder(self.encode(x)))
 
 
 def fraction_of_variance_unexplained(x: np.ndarray, x_hat: np.ndarray) -> float:
-    """How much of ``x``'s variance its reconstruction ``x_hat`` misses: the
-    squared error summed over every row and column, over the squared
-    distances from each column's mean summed the same way. 0 is a perfect
-    reconstruction; 1 is no better than predicting each column's mean.
-
-    Each column is measured from its own mean, so columns whose means differ
-    don't count as variance to explain. Sums are taken in float64, as float32
-    sums over this many values lose precision."""
+    # use float64 for more precision
     x = np.asarray(x, dtype=np.float64)
     x_hat = np.asarray(x_hat, dtype=np.float64)
     return float(((x - x_hat) ** 2).sum() / ((x - x.mean(axis=0)) ** 2).sum())
@@ -301,6 +327,12 @@ def fraction_of_variance_unexplained(x: np.ndarray, x_hat: np.ndarray) -> float:
 def train_autoencoder(autoencoder: AE, data: np.ndarray, validation_data: list[tuple[str, np.ndarray]], n_epochs=2048,
                       *, name='ae'):
     torch_data = torch.from_numpy(data)
+    # Scale by the training data only; the autoencoder keeps these statistics
+    # and applies them to whatever it encodes later.
+    autoencoder.fit_standardization(data)
+    # The loss compares standardized values, so every column counts alike
+    # rather than the ones with the largest ranges dominating.
+    target = autoencoder.standardize(torch_data)
     optimizer = torch.optim.Adam(autoencoder.parameters(), lr=1e-3)
     loss_fn = torch.nn.MSELoss()
 
@@ -309,15 +341,18 @@ def train_autoencoder(autoencoder: AE, data: np.ndarray, validation_data: list[t
     for epoch in tqdm(range(n_epochs)):
         autoencoder.train()
         data_hat, _ = autoencoder(torch_data)
-        loss = loss_fn(data_hat, torch_data)
+        loss = loss_fn(data_hat, target)
         losses.append(loss.item())
         optimizer.zero_grad()
         loss.backward()
         optimizer.step()
-    _, ax = plt.subplots(figsize=(6, 3))
+    fig, ax = plt.subplots(figsize=(6, 3))
     ax.set_title('Autoencoder training losses')
     ax.plot(losses)
-    plt.savefig(f'{name}-training-losses.png', dpi=400)
+    # Save this figure (not whatever pyplot thinks is current) and close it,
+    # so the figures don't pile up in memory, one per autoencoder.
+    fig.savefig(f'{name}-training-losses.png', dpi=400)
+    plt.close(fig)
 
     autoencoder.eval()
     data_hat = autoencoder.reconstruct(torch_data).numpy()
@@ -347,18 +382,19 @@ def main():
         'truncate32': lambda hdr, series: series[-32:],
     }
 
-   
-    ae_datasets = {name: np.vstack(load_data_from_disk((50, 100), preprocessors['nothing'], name, False)[0])
-                   for name in TRAINING_DATASETS}
-    for name, dataset in ae_datasets.items():
-        # np_dataset = np.vstack([df for df in dataset])
-        # assert np_dataset.ndim == 2
-        train_autoencoder(AE(dataset.shape[1]), dataset, [(nm, xs) for nm, xs in ae_datasets.items() if nm != name],
-                          name=name)
-    exit()
+    # autoencoder evaluation
+    # ae_datasets = {name: np.vstack(load_data_from_disk((50, 100), preprocessors['nothing'], name, False)[0])
+    #                for name in TRAINING_DATASETS}
+    # for name, dataset in ae_datasets.items():
+    #     # np_dataset = np.vstack([df for df in dataset])
+    #     # assert np_dataset.ndim == 2
+    #     train_autoencoder(AE(dataset.shape[1]), dataset, [(nm, xs) for nm, xs in ae_datasets.items() if nm != name],
+    #                       name=name)
+    # exit()
 
     parser = argparse.ArgumentParser()
-    parser.add_argument('--preprocess', type=str, choices=list(preprocessors))
+    parser.add_argument('--preprocess', type=str, choices=list(preprocessors), required=True)
+    parser.add_argument('--autoencode', default=False, action='store_true')
     args = parser.parse_args()
 
     def mk_clf():
@@ -386,11 +422,14 @@ def main():
     process_time_series = preprocessors[args.preprocess]
     cached_data_lock = threading.Lock()
     dataset_cache = {}
-    def get_cached_data(tick_bound, name, for_testing):
+    def get_cached_data(tick_bound, name, for_testing, training_map: str):
         with cached_data_lock:
-            k = tick_bound, name, for_testing
+            # The data depends on the training map only when it goes through
+            # that map's autoencoder; otherwise share it between training maps.
+            k = tick_bound, name, for_testing, training_map if args.autoencode else None
             if k not in dataset_cache:
-                dataset = load_data_from_disk(tick_bound, process_time_series, name, for_testing)
+                dataset = load_data_from_disk(tick_bound, process_time_series, name, for_testing,
+                                              args.autoencode, training_map)
                 dataset_cache[k] = dataset
             return dataset_cache[k]
 
@@ -409,7 +448,7 @@ def main():
         testing_maj_vote_scores = defaultdict(list)
         for tick_ub in tick_ubs:
             tick_bound = (tick_lb, tick_ub)
-            X, y = get_cached_data(tick_bound, training, False)
+            X, y = get_cached_data(tick_bound, training, False, training)
             clf = mk_clf()
             # clf = SGDClassifier(loss='log_loss', random_state=0, max_iter=1000)
             clf.fit(X, y)
@@ -418,7 +457,7 @@ def main():
 
             for map_name in all_datasets:
                 if map_name != training:
-                    val_X, val_y = get_cached_data(tick_bound, map_name, False)
+                    val_X, val_y = get_cached_data(tick_bound, map_name, False, training)
                     validation_scores[map_name].append(clf.score(val_X, val_y))
                     validation_maj_vote_scores[map_name].append(most_common_guess_score(val_y))
 
@@ -426,7 +465,7 @@ def main():
                     validation_false_positive_rate[map_name].append(fpr)
                     validation_false_negative_rate[map_name].append(fnr)
 
-                test_X, test_y = get_cached_data(tick_bound, map_name, True)
+                test_X, test_y = get_cached_data(tick_bound, map_name, True, training)
                 testing_scores[map_name].append(clf.score(test_X, test_y))
                 testing_maj_vote_scores[map_name].append(most_common_guess_score(test_y))
 
@@ -475,8 +514,9 @@ def main():
                 testing_mistake_rate_ax.plot(tick_ubs, testing_false_negative_rate[map_name],
                                              label=f'False Negative Rate on {map_name}',
                                              c=COLORS[map_name], linestyle=(5, (10, 3)))
-                map_ax.imshow(plt.imread(MAPS[training]))
-                map_ax.set_title(f'Render of "{training}"')
+
+            map_ax.imshow(plt.imread(MAPS[training]))
+            map_ax.set_title(f'Render of "{training}"')
 
             validation_ax.legend()
             validation_ax.set_title('Validation Accuracy')
@@ -520,7 +560,7 @@ def view_projection_of_data():
     """
     I wrote this to check for obvious patterns in the data, but none turned up
     """
-    run_hdr, run_data, run_categories = load_run_summaries(
+    run_hdr, run_data = load_run_summaries(
         TRAINING_DATASETS['labyrinth'][0], ['run', 'status']
     )
     tick_hdr, tick_data = load_tick_runs(TRAINING_DATASETS['labyrinth'][1])
