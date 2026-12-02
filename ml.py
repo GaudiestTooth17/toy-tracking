@@ -7,6 +7,7 @@ import argparse
 import csv
 import itertools as it
 import sys
+sys.modules['triton'] = None  # Hide Triton from PyTorch so I don't see a bunch of warnings and can keep using freethreading
 import threading
 
 from joblib import Parallel, delayed
@@ -19,15 +20,16 @@ from sklearn.preprocessing import StandardScaler
 from sktime.classification.kernel_based import RocketClassifier
 from sktime.pipeline import make_pipeline
 from sktime.transformations.panel.padder import PaddingTransformer
-from sktime.transformations.panel.rocket import MiniRocketMultivariateVariable
 from tqdm import tqdm
+import matplotlib
+matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import torch
 
 from toy_tracking.dataset import load_dataset, read_tick_csv, tick_log_header
 from toy_tracking.agent import AgentStatus
-
 
 TRAINING_DATASETS = {
     'colossal-cave': ('per_run_colossal-cave-adventure.bmp_seed1.csv',
@@ -56,13 +58,12 @@ COLORS = {
     'big': 'blue',
 }
 # RNG = np.random.default_rng(42)
-# KERNELS = RNG.uniform(-1, 1, size=(100, 10))
 
 
 def load_tick_runs(
     path: str | Path,
     columns: Sequence[str] | None = None,
-    dtype: type = np.float64,
+    dtype: type = np.float32,
 ) -> tuple[dict[str, int], np.ndarray]:
     """Read a tick log saved by ``batch.py --ticks-out`` (CSV or NPZ) as one
     2D array, with a row per agent per tick per run. The returned header maps
@@ -114,7 +115,7 @@ RUN_SUMMARY_TEXT_COLUMNS = ("changes", "config_changes")
 def load_run_summaries(
     path: str | Path,
     columns: Sequence[str] | None = None,
-    dtype: type = np.float64,
+    dtype: type = np.float32,
 ) -> tuple[dict[str, int], np.ndarray, dict[str, list[str]]]:
     """Read a per-run log saved by ``Dataset.save`` (``batch.py``'s CSV) as
     one array, with a row per agent per run and a column for each name in the
@@ -258,6 +259,83 @@ def calc_false_rates(clf, X, y):
     return fpr, fnr
 
 
+class AE(torch.nn.Module):
+    def __init__(self, in_dim):
+        super().__init__()
+        hidden_dim = in_dim // 2
+        latent_dim = 3
+        self.encoder = torch.nn.Sequential(torch.nn.Linear(in_dim, hidden_dim), torch.nn.ReLU(),
+                                           torch.nn.Linear(hidden_dim, hidden_dim), torch.nn.ReLU(),
+                                           torch.nn.Linear(hidden_dim, latent_dim))
+        self.decoder = torch.nn.Sequential(torch.nn.Linear(latent_dim, hidden_dim), torch.nn.ReLU(),
+                                           torch.nn.Linear(hidden_dim, hidden_dim), torch.nn.ReLU(),
+                                           torch.nn.Linear(hidden_dim, in_dim))
+
+    def forward(self, x):
+        encoded = self.encoder(x)
+        return self.decoder(encoded), encoded
+
+    @torch.no_grad()
+    def encode(self, x):
+        return self.encoder(x)
+
+    @torch.no_grad()
+    def reconstruct(self, x):
+        return self.decoder(self.encoder(x))
+
+
+def fraction_of_variance_unexplained(x: np.ndarray, x_hat: np.ndarray) -> float:
+    """How much of ``x``'s variance its reconstruction ``x_hat`` misses: the
+    squared error summed over every row and column, over the squared
+    distances from each column's mean summed the same way. 0 is a perfect
+    reconstruction; 1 is no better than predicting each column's mean.
+
+    Each column is measured from its own mean, so columns whose means differ
+    don't count as variance to explain. Sums are taken in float64, as float32
+    sums over this many values lose precision."""
+    x = np.asarray(x, dtype=np.float64)
+    x_hat = np.asarray(x_hat, dtype=np.float64)
+    return float(((x - x_hat) ** 2).sum() / ((x - x.mean(axis=0)) ** 2).sum())
+
+
+def train_autoencoder(autoencoder: AE, data: np.ndarray, validation_data: list[tuple[str, np.ndarray]], n_epochs=2048,
+                      *, name='ae'):
+    torch_data = torch.from_numpy(data)
+    optimizer = torch.optim.Adam(autoencoder.parameters(), lr=1e-3)
+    loss_fn = torch.nn.MSELoss()
+
+    # Our dataset is small, so we can do full batch gradient descent
+    losses = []
+    for epoch in tqdm(range(n_epochs)):
+        autoencoder.train()
+        data_hat, _ = autoencoder(torch_data)
+        loss = loss_fn(data_hat, torch_data)
+        losses.append(loss.item())
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+    _, ax = plt.subplots(figsize=(6, 3))
+    ax.set_title('Autoencoder training losses')
+    ax.plot(losses)
+    plt.savefig(f'{name}-training-losses.png', dpi=400)
+
+    autoencoder.eval()
+    data_hat = autoencoder.reconstruct(torch_data).numpy()
+    training_fvu = fraction_of_variance_unexplained(data, data_hat)
+    print(f'# {name}')
+    print(f'{training_fvu=}')
+    total_val_fvu = 0
+    for vname, vdata in validation_data:
+        vdata_hat = autoencoder.reconstruct(torch.from_numpy(vdata)).numpy()
+        val_fvu = fraction_of_variance_unexplained(vdata, vdata_hat)
+        print(f'{vname}: {val_fvu=}')
+        total_val_fvu += val_fvu
+    print(f'{total_val_fvu=}')
+    print()
+
+    return autoencoder
+
+
 def main():
     preprocessors = {
         'elementary': get_elementary_statistics_from_time_series,
@@ -268,6 +346,16 @@ def main():
         'truncate9': lambda hdr, series: series[-9:],
         'truncate32': lambda hdr, series: series[-32:],
     }
+
+   
+    ae_datasets = {name: np.vstack(load_data_from_disk((50, 100), preprocessors['nothing'], name, False)[0])
+                   for name in TRAINING_DATASETS}
+    for name, dataset in ae_datasets.items():
+        # np_dataset = np.vstack([df for df in dataset])
+        # assert np_dataset.ndim == 2
+        train_autoencoder(AE(dataset.shape[1]), dataset, [(nm, xs) for nm, xs in ae_datasets.items() if nm != name],
+                          name=name)
+    exit()
 
     parser = argparse.ArgumentParser()
     parser.add_argument('--preprocess', type=str, choices=list(preprocessors))
@@ -348,64 +436,68 @@ def main():
 
             # plot_error_contours(clf, hinge_loss, X, y)
 
-        fig, ((training_ax, val_mistake_rate_ax, validation_ax), (testing_ax, testing_mistake_rate_ax, map_ax)) =\
-            plt.subplots(2, 3, figsize=(24, 12))
-        for ax in [training_ax, val_mistake_rate_ax, validation_ax, testing_ax, testing_mistake_rate_ax]:
-            ax.set_xlabel(f'Upper Bound Ticks (lower bound is {tick_lb})')
-            ax.set_ylim(0, 1)
-        for ax in [training_ax, validation_ax, testing_ax]:
-            ax.set_ylabel('Model Accuracy')
-        for ax in [val_mistake_rate_ax, testing_mistake_rate_ax]:
-            ax.set_ylabel('Rate')
+        def save_plots():
+            fig, ((training_ax, val_mistake_rate_ax, validation_ax), (testing_ax, testing_mistake_rate_ax, map_ax)) =\
+                plt.subplots(2, 3, figsize=(24, 12))
+            for ax in [training_ax, val_mistake_rate_ax, validation_ax, testing_ax, testing_mistake_rate_ax]:
+                ax.set_xlabel(f'Upper Bound Ticks (lower bound is {tick_lb})')
+                ax.set_ylim(0, 1)
+            for ax in [training_ax, validation_ax, testing_ax]:
+                ax.set_ylabel('Model Accuracy')
+            for ax in [val_mistake_rate_ax, testing_mistake_rate_ax]:
+                ax.set_ylabel('Rate')
 
-        training_ax.plot(tick_ubs, training_scores, label='Training Accuracy', c=COLORS[training])
-        training_ax.plot(tick_ubs, majority_vote_scores,
-                         linestyle='dashed', c=COLORS[training], label='Majority Vote Accuracy')
-        training_ax.set_title('Training')
-        training_ax.legend()
-        for map_name in all_datasets:
-            if map_name != training:
-                validation_ax.plot(tick_ubs, validation_scores[map_name], label=f'Accuracy on {map_name}',
-                                   c=COLORS[map_name])
-                validation_ax.plot(tick_ubs, validation_maj_vote_scores[map_name],
-                                   linestyle='dashed', c=COLORS[map_name],
-                                   label=f'Majority vote accuracy on {map_name}')
-                val_mistake_rate_ax.plot(tick_ubs, validation_false_positive_rate[map_name],
-                                         label=f'False Positive Rate on {map_name}',
-                                         c=COLORS[map_name], linestyle=(0, (1, 1)))
-                val_mistake_rate_ax.plot(tick_ubs, validation_false_negative_rate[map_name],
-                                         label=f'False Negative Rate on {map_name}',
-                                         c=COLORS[map_name], linestyle=(5, (10, 3)))
+            training_ax.plot(tick_ubs, training_scores, label='Training Accuracy', c=COLORS[training])
+            training_ax.plot(tick_ubs, majority_vote_scores,
+                             linestyle='dashed', c=COLORS[training], label='Majority Vote Accuracy')
+            training_ax.set_title('Training')
+            training_ax.legend()
+            for map_name in all_datasets:
+                if map_name != training:
+                    validation_ax.plot(tick_ubs, validation_scores[map_name], label=f'Accuracy on {map_name}',
+                                       c=COLORS[map_name])
+                    validation_ax.plot(tick_ubs, validation_maj_vote_scores[map_name],
+                                       linestyle='dashed', c=COLORS[map_name],
+                                       label=f'Majority vote accuracy on {map_name}')
+                    val_mistake_rate_ax.plot(tick_ubs, validation_false_positive_rate[map_name],
+                                             label=f'False Positive Rate on {map_name}',
+                                             c=COLORS[map_name], linestyle=(0, (1, 1)))
+                    val_mistake_rate_ax.plot(tick_ubs, validation_false_negative_rate[map_name],
+                                             label=f'False Negative Rate on {map_name}',
+                                             c=COLORS[map_name], linestyle=(5, (10, 3)))
 
-            testing_ax.plot(tick_ubs, testing_scores[map_name], label=f'Accuracy on {map_name}', c=COLORS[map_name])
-            testing_ax.plot(tick_ubs, testing_maj_vote_scores[map_name],
-                            linestyle='dashed', c=COLORS[map_name], label=f'Majority vote accuracy on {map_name}')
-            testing_mistake_rate_ax.plot(tick_ubs, testing_false_positive_rate[map_name],
-                                         label=f'False Positive Rate on {map_name}',
-                                         c=COLORS[map_name], linestyle=(0, (1, 1)))
-            testing_mistake_rate_ax.plot(tick_ubs, testing_false_negative_rate[map_name],
-                                         label=f'False Negative Rate on {map_name}',
-                                         c=COLORS[map_name], linestyle=(5, (10, 3)))
-            map_ax.imshow(plt.imread(MAPS[training]))
-            map_ax.set_title(f'Render of "{training}"')
+                testing_ax.plot(tick_ubs, testing_scores[map_name], label=f'Accuracy on {map_name}', c=COLORS[map_name])
+                testing_ax.plot(tick_ubs, testing_maj_vote_scores[map_name],
+                                linestyle='dashed', c=COLORS[map_name], label=f'Majority vote accuracy on {map_name}')
+                testing_mistake_rate_ax.plot(tick_ubs, testing_false_positive_rate[map_name],
+                                             label=f'False Positive Rate on {map_name}',
+                                             c=COLORS[map_name], linestyle=(0, (1, 1)))
+                testing_mistake_rate_ax.plot(tick_ubs, testing_false_negative_rate[map_name],
+                                             label=f'False Negative Rate on {map_name}',
+                                             c=COLORS[map_name], linestyle=(5, (10, 3)))
+                map_ax.imshow(plt.imread(MAPS[training]))
+                map_ax.set_title(f'Render of "{training}"')
 
-        validation_ax.legend()
-        validation_ax.set_title('Validation Accuracy')
-        val_mistake_rate_ax.legend()
-        val_mistake_rate_ax.set_title('False Positive/Negative Rates on Validation Set')
-        testing_ax.legend()
-        testing_mistake_rate_ax.legend()
-        testing_mistake_rate_ax.set_title('False Positive/Negative Rates on Testing Set')
-        testing_ax.set_title('Tests on the same maps with a different seed')
-        fig.suptitle(f'Training Set "{training}"')
-        plt.savefig(f'training-on-{training}.png', dpi=600)
-        plt.close(fig)
+            validation_ax.legend()
+            validation_ax.set_title('Validation Accuracy')
+            val_mistake_rate_ax.legend()
+            val_mistake_rate_ax.set_title('False Positive/Negative Rates on Validation Set')
+            testing_ax.legend()
+            testing_mistake_rate_ax.legend()
+            testing_mistake_rate_ax.set_title('False Positive/Negative Rates on Testing Set')
+            testing_ax.set_title('Tests on the same maps with a different seed')
+            fig.suptitle(f'Training Set "{training}"')
+            plt.savefig(f'training-on-{training}.png', dpi=600)
+            plt.close(fig)
+        return save_plots
 
     # for training in tqdm(all_datasets):
     #     do_analysis(training)
 
     with ThreadPoolExecutor(max_workers=4) as ex:
-        ex.map(do_analysis, all_datasets)
+        save_plot_functions = list(ex.map(do_analysis, all_datasets))
+    for func in save_plot_functions:
+        func()
 
 
 def plot_error_contours(clf, loss, X, y):

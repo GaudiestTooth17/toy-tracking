@@ -140,6 +140,9 @@ SGDClassifier with hinge loss is crap. Log loss seems decent.
 ## 30 Nov 2026
 I've been doing some experiments using the LogisticRegression classifier and changing the preprocessing step. It looks like the gains from adding mean and variance on top of min max stats for each column are very modest. Using only mean works some of the time, but it doesn't seem to have enough information. Variance does shockingly well, except when trained on warren. It has decent training accuracy on warren, but it seems like variance must mean something different on warren than on other maps. When only the variance data is passed through on all the datasets, the resulting predictor is almost indistinguishable in accuracy from a predictor that always chooses the majority vote of whichever outcome was most likely in the training data (even though it doesn't have access to that vote).
 
+## 1 Dec 2026
+It look's like labyrinth is the most similar to the rest of the environments because it has the lowest total FVU when I train an autoencoder on it and validate against the rest of the data from ticks 50 to 100 with latent_dim=4. This also holds when I change latent_dim to 3. Actually, it has a very slightly lower FVU.
+
 
 # TODO
 - Add another agent with minimal communication
