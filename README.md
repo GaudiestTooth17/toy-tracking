@@ -1,10 +1,13 @@
 # toy-tracking
 
-Assumption alignment tracking in a grid world. See `SPEC.md` for the requirements.
+Assumption alignment tracking in a grid world. Most of this document has to do with data production and simulation viewing.
+
+## Machine Learning
+All the machine learning code is in ml.py along with code for loading data from disk into RAM.
 
 ## Setup
 
-Requires Python 3.13, or free-threaded Python 3.14 (`python3.14t`), on which `batch.py` runs its workers as threads instead of subprocesses.
+Requires free-threaded Python 3.14 (`python3.14t`), on which `batch.py` runs its workers as threads to produce a dataset of assumption alignment and progress measurements.
 
 ```
 python3.13 -m venv venv
