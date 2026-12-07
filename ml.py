@@ -340,8 +340,10 @@ def fraction_of_variance_unexplained(x: np.ndarray, x_hat: np.ndarray) -> float:
     return float(((x - x_hat) ** 2).sum() / ((x - x.mean(axis=0)) ** 2).sum())
 
 
-def train_autoencoder(autoencoder: AE, data: np.ndarray, validation_data: list[tuple[str, np.ndarray]], n_epochs=2048,
-                      *, name='ae'):
+def train_autoencoder(autoencoder: AE, data: np.ndarray,
+                      validation_data: list[tuple[str, np.ndarray]],
+                      n_epochs=2048,
+                      *, name='ae', seed=67):
     torch_data = torch.from_numpy(data)
     # Scale by the training data only; the autoencoder keeps these statistics
     # and applies them to whatever it encodes later.
@@ -352,6 +354,7 @@ def train_autoencoder(autoencoder: AE, data: np.ndarray, validation_data: list[t
     optimizer = torch.optim.Adam(autoencoder.parameters(), lr=1e-3)
     loss_fn = torch.nn.MSELoss()
 
+    torch.manual_seed(seed)
     # Our dataset is small, so we can do full batch gradient descent
     losses = []
     for epoch in tqdm(range(n_epochs)):
@@ -415,12 +418,12 @@ def load_or_train_autoencoder(data: np.ndarray, *,
 
     if path.exists():
         return load_autoencoder(path, data.shape[1], name)
-    autoencoder = AE(data.shape[1])
 
+    autoencoder = AE(data.shape[1])
     # The seed decides the initial weights, so set it before building the
     # autoencoder that gets trained.
-    torch.manual_seed(seed)
-    autoencoder, losses = train_autoencoder(AE(data.shape[1]), data, [], n_epochs, name=name)
+    autoencoder, losses = train_autoencoder(AE(data.shape[1]), data, [], n_epochs,
+                                            name=name, seed=seed)
     cache_dir.mkdir(exist_ok=True)
     # Write then rename, so an interrupted run can't leave a half-written file.
     tmp = path.with_suffix('.tmp')
@@ -452,14 +455,22 @@ def main():
     }
 
     # autoencoder evaluation
-    # ae_datasets = {name: np.vstack(load_data_from_disk((50, 100), preprocessors['nothing'], name, False)[0])
-    #                for name in TRAINING_DATASETS}
-    # for name, dataset in ae_datasets.items():
-    #     # np_dataset = np.vstack([df for df in dataset])
-    #     # assert np_dataset.ndim == 2
-    #     train_autoencoder(AE(dataset.shape[1]), dataset, [(nm, xs) for nm, xs in ae_datasets.items() if nm != name],
-    #                       name=name)
-    # exit()
+    def get_stats_cols(rows, hdr):
+        statistics_cols = ~np.isin(np.arange(len(hdr)), [hdr['run'], hdr['tick'], hdr['agent']])
+        return rows[:, statistics_cols]
+
+    ae_datasets = {
+        name: get_stats_cols(*load_data_from_disk((50, 100),
+                                                  None,
+                                                  name, False, False, ''))
+        for name in TRAINING_DATASETS
+    }
+    for name, dataset in ae_datasets.items():
+        train_autoencoder(AE(dataset.shape[1]), dataset,
+                          [(nm, xs) for nm, xs in ae_datasets.items() if nm != name],
+                          seed=67,
+                          name=name)
+    exit()
 
     parser = argparse.ArgumentParser()
     parser.add_argument('--preprocess', type=str, choices=list(preprocessors), required=True)

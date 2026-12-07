@@ -22,7 +22,7 @@ def main():
     training_map_to_pos = defaultdict(lambda: None)
     map_map_fvu = defaultdict(lambda: defaultdict(list))
     for (training_map, tick_range), autoencoder in tqdm(params_to_ae.items()):
-        if tick_range != (50, 300):
+        if tick_range != (50, 100):
             continue
         G = params_to_graph[training_map, tick_range]
         for other_map in ml.TRAINING_DATASETS:
