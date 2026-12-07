@@ -110,7 +110,7 @@ def _add_scenario_args(p: argparse.ArgumentParser) -> None:
         "--wall-speed", type=float, default=ScenarioConfig.wall_speed, help="moving walls' speed in cells per tick"
     )
     p.add_argument("--max-ticks", type=int, default=ScenarioConfig.max_ticks)
-    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--seed", type=int, default=None)
 
 
 def _build(config: ScenarioConfig, run: int, rng: np.random.Generator):

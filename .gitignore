@@ -17,3 +17,6 @@ venv/
 next-changes.md
 tags
 *.csv
+
+# Trained autoencoders (ml.py)
+autoencoder-cache/

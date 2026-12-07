@@ -2028,22 +2028,21 @@ def test_ml_loads_run_summaries(tmp_path):
     config = ScenarioConfig(MAPS / "one_wall.bmp", random_walls=3, max_ticks=40)
     data = run_batch(lambda i, rng: build_simulation(config, rng), 3, seed=2)
     data.save(tmp_path / "log.csv")
-    header, table, categories = load_run_summaries(tmp_path / "log.csv")
+    header, table = load_run_summaries(tmp_path / "log.csv")
     assert header["run"] == 0 and "changes" not in header and "config_changes" not in header
     assert list(header.values()) == list(range(len(header)))
     assert table.shape == (3, len(header))
     column = lambda name: table[:, header[name]]
     assert (column("run") == [0, 1, 2]).all()
     assert (column("ticks") == [r.ticks for r in data]).all()
-    assert categories["name"] == ["agent"] and (column("name") == 0).all()
-    statuses = [r.agents[0].status.value for r in data]
-    assert [categories["status"][int(k)] for k in column("status")] == statuses
+    assert (column("name") == 0).all()
+    statuses = [AgentStatus.integer_value(r.agents[0].status) for r in data]
+    assert (column("status") == statuses).all()
     assert (column("config.random_goal") == 0).all()  # False
     assert np.isnan(column("config.block_at")).all()  # empty
 
-    header, table, categories = load_run_summaries(tmp_path / "log.csv", ["ticks", "changes"], np.float32)
+    header, table = load_run_summaries(tmp_path / "log.csv", ["ticks", "changes"], np.float32)
     assert header == {"ticks": 0, "changes": 1} and table.dtype == np.float32
-    assert "changes" in categories
     with pytest.raises(ValueError, match="nope"):
         load_run_summaries(tmp_path / "log.csv", ["nope"])
 

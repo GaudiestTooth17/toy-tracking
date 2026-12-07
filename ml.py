@@ -5,7 +5,10 @@ from pathlib import Path
 from typing import Callable
 import argparse
 import csv
+import hashlib
+import inspect
 import itertools as it
+import os
 import sys
 sys.modules['triton'] = None  # Hide Triton from PyTorch so I don't see a bunch of warnings and can keep using freethreading
 import threading
@@ -21,8 +24,9 @@ from sktime.classification.kernel_based import RocketClassifier
 from sktime.pipeline import make_pipeline
 from sktime.transformations.panel.padder import PaddingTransformer
 from tqdm import tqdm
-import matplotlib
-matplotlib.use('Agg')
+if __name__ == '__main__':  # only go into non interactive mode if this script wasn't imported
+    import matplotlib
+    matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -32,6 +36,9 @@ from toy_tracking.dataset import load_dataset, read_tick_csv, tick_log_header
 from toy_tracking.agent import AgentStatus
 
 AUTOENCODERS = {}
+#: Trained autoencoders saved by load_or_train_autoencoder, so a later run
+#: with the same data and code loads them instead of training them again.
+AUTOENCODER_CACHE_DIR = Path('autoencoder-cache')
 TRAINING_DATASETS = {
     'colossal-cave': ('per_run_colossal-cave-adventure.bmp_seed1.csv',
                       'per_tick_colossal-cave-adventure.bmp_seed1.csv'),
@@ -174,8 +181,12 @@ def load_run_summaries(
     return wanted, data
 
 
+def name_autoencoder_file(training_map: str, tick_range: tuple[int, int], file_ext: str):
+    return f'{training_map}-ticks-{tick_range[0]}-{tick_range[1]}{file_ext}'
+
+
 def load_data_from_disk(tick_range: tuple[int, int],
-                        process_time_series: Callable[[dict[str, int], np.ndarray], np.ndarray],
+                        process_time_series: None | Callable[[dict[str, int], np.ndarray], np.ndarray],
                         which: str, for_testing: bool,
                         use_autoencoder: bool, training_map: str):
     dataset = TESTING_DATASETS if for_testing else TRAINING_DATASETS
@@ -185,24 +196,27 @@ def load_data_from_disk(tick_range: tuple[int, int],
     tick_hdr, tick_data = load_tick_runs(dataset[which][1])
     relevant_rows = tick_data[(tick_data[:, tick_hdr['tick']] >= tick_range[0]) &
                               (tick_data[:, tick_hdr['tick']] < tick_range[1])]
-    statistics_cols = ~np.isin(np.arange(len(tick_hdr)),
-                               [tick_hdr['run'], tick_hdr['tick'], tick_hdr['agent']])
     runs_to_keep = run_data[
         np.isin(run_data[:, run_hdr['run']], relevant_rows[:, tick_hdr['run']])
     ]
 
+    if process_time_series is None:
+        # return relevant_rows, runs_to_keep[:, run_hdr['status']]
+        return relevant_rows, tick_hdr
+
     # NOTE: It is vital that the statistics columns all come after the metadata columns.
     #       If this isn't the case, the hstack will break tick_hdr's indices
+    statistics_cols = ~np.isin(np.arange(len(tick_hdr)),
+                               [tick_hdr['run'], tick_hdr['tick'], tick_hdr['agent']])
     if use_autoencoder:
         # need a new autoencoder from the current data since we are training on the current map
         if which == training_map and not for_testing:
-            torch.manual_seed(67)
-            AUTOENCODERS[tick_range, training_map] =\
-                train_autoencoder(AE(relevant_rows[:, statistics_cols].shape[1]),
-                                  relevant_rows[:, statistics_cols], [],
-                                  # One autoencoder per map and tick range: name both, so
-                                  # each loss plot gets its own file.
-                                  name=f'{training_map}-ticks-{tick_range[0]}-{tick_range[1]}')
+            AUTOENCODERS[tick_range, training_map] = load_or_train_autoencoder(
+                relevant_rows[:, statistics_cols],
+                # One autoencoder per map and tick range: name both, so
+                # each loss plot gets its own file.
+                name=name_autoencoder_file(training_map, tick_range, '.pt')
+            )
         encoded_data = AUTOENCODERS[tick_range, training_map].encode(
             torch.from_numpy(relevant_rows[:, statistics_cols])
         ).numpy()
@@ -314,6 +328,8 @@ class AE(torch.nn.Module):
 
     @torch.no_grad()
     def reconstruct(self, x):
+        if isinstance(x, np.ndarray):
+            return self.unstandardize(self.decoder(self.encode(torch.from_numpy(x)))).numpy()
         return self.unstandardize(self.decoder(self.encode(x)))
 
 
@@ -346,13 +362,7 @@ def train_autoencoder(autoencoder: AE, data: np.ndarray, validation_data: list[t
         optimizer.zero_grad()
         loss.backward()
         optimizer.step()
-    fig, ax = plt.subplots(figsize=(6, 3))
-    ax.set_title('Autoencoder training losses')
-    ax.plot(losses)
-    # Save this figure (not whatever pyplot thinks is current) and close it,
-    # so the figures don't pile up in memory, one per autoencoder.
-    fig.savefig(f'{name}-training-losses.png', dpi=400)
-    plt.close(fig)
+    plot_training_losses(losses, name)
 
     autoencoder.eval()
     data_hat = autoencoder.reconstruct(torch_data).numpy()
@@ -368,6 +378,65 @@ def train_autoencoder(autoencoder: AE, data: np.ndarray, validation_data: list[t
     print(f'{total_val_fvu=}')
     print()
 
+    return autoencoder, losses
+
+
+def plot_training_losses(losses: list[float], name: str) -> None:
+    fig, ax = plt.subplots(figsize=(6, 3))
+    ax.set_title('Autoencoder training losses')
+    ax.plot(losses)
+    # Save this figure (not whatever pyplot thinks is current) and close it,
+    # so the figures don't pile up in memory, one per autoencoder.
+    fig.savefig(f'{name}-training-losses.png', dpi=400)
+    plt.close(fig)
+
+
+def load_or_train_autoencoder(data: np.ndarray, *,
+                              name: str, cache_dir='autoencoder-cache', n_epochs=2048, seed=67) -> AE:
+    """
+    Train an autoencoder on data, or load the one a previous run trained, from AUTOENCODER_CACHE_DIR.
+    Either way, its loss plot is saved as <name>-training-losses.png.
+
+    A saved autoencoder is reused only if everything that decides its weights matches: the data's
+    bytes, shape and type, the epochs, the seed, and the source code of AE and train_autoencoder.
+    Change any of them and it trains a new one. Delete the directory to clear the cache.
+
+    Not thread safe: seeding sets PyTorch's global random state, so it must be called while holding
+    a lock if it is called by a separate thread
+    """
+    data = np.ascontiguousarray(data)
+    key = hashlib.sha256()
+    key.update(repr((data.shape, str(data.dtype), n_epochs, seed)).encode())
+    key.update(inspect.getsource(AE).encode())
+    key.update(inspect.getsource(train_autoencoder).encode())
+    key.update(data.tobytes())
+    cache_dir = Path(cache_dir)
+    path = cache_dir / f'{name}-{key.hexdigest()[:16]}.pt'
+
+    if path.exists():
+        return load_autoencoder(path, data.shape[1], name)
+    autoencoder = AE(data.shape[1])
+
+    # The seed decides the initial weights, so set it before building the
+    # autoencoder that gets trained.
+    torch.manual_seed(seed)
+    autoencoder, losses = train_autoencoder(AE(data.shape[1]), data, [], n_epochs, name=name)
+    cache_dir.mkdir(exist_ok=True)
+    # Write then rename, so an interrupted run can't leave a half-written file.
+    tmp = path.with_suffix('.tmp')
+    torch.save({'state_dict': autoencoder.state_dict(), 'losses': losses}, tmp)
+    tmp.replace(path)
+    return autoencoder
+
+
+def load_autoencoder(path: os.PathLike, in_dim_size: int, name: str = ''):
+    autoencoder = AE(in_dim_size)
+    saved = torch.load(path)
+    autoencoder.load_state_dict(saved['state_dict'])
+    autoencoder.eval()
+    if name != '':
+        plot_training_losses(saved['losses'], name)
+        print(f'# {name}: loaded from {path}')
     return autoencoder
 
 
@@ -415,7 +484,6 @@ def main():
         return s
 
     tick_lb = 50
-    # tick_ubs = [100, 150, 200, 250, 300]
     tick_ubs = [100, 125, 150, 175, 200, 225, 250, 275, 300]
     all_datasets = sorted(TRAINING_DATASETS.keys())
 
@@ -530,9 +598,6 @@ def main():
             plt.savefig(f'training-on-{training}.png', dpi=600)
             plt.close(fig)
         return save_plots
-
-    # for training in tqdm(all_datasets):
-    #     do_analysis(training)
 
     with ThreadPoolExecutor(max_workers=4) as ex:
         save_plot_functions = list(ex.map(do_analysis, all_datasets))
