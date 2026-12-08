@@ -146,15 +146,14 @@ It look's like labyrinth is the most similar to the rest of the environments bec
 
 # TODO
 ## Immediately
-- Figure out why autoencoding makes the algorithm work better. I think it probably reduces overfitting, but I want to have a better reason to believe that.
-- Figure out why there is an asymmetry in autoencoding reconstruction error and ML prediction power.
-- Look at some simulations running on warren and labyrinth and try to figure out what is different about them. I think the agent might get stuck in some of warren's rooms because of the moving obstacles.
-  - The agent doesn't get stuck because of moving obstacles. Actually, not many of the obstacles move at all. The agent back tracks a lot on warren. I think it's because the obstacles are very densely packed and the doors between squares are very small, so when the agent slips it easily loses track of the narrow passage ways it needs to move forwards. Labyrinth, on the other hand, lets the agent move forward very smoothly. There's comparatively a lot of open space so there's more room for the sensors to malfunction. I hypothesize that the assumption "belief_matches_world" is more important on warren than on other maps.
 
 ## Later
 - Add another agent with minimal communication
-- Add sensor localization noise
 - Think about how classification of the black box is different than just determining if a cell if occupied
-- Just keep the goal stationary
-- Implement theorem 1.3.2 from Markov Chains for a progress checker (time elapsed/time for random walk to find goal)
 - I think that a progress checker inspired by prequential coding (see 3B1B Compression is Intelligence part 3) that constantly gets better at predicting the agent's actions would be interesting to work on
+- Figure out why autoencoding makes the algorithm work better. I think it probably reduces overfitting, but I want to have a better reason to believe that.
+  - It actually makes it worse.
+- Figure out why there is an asymmetry in autoencoding reconstruction error and ML prediction power.
+  - Some maps have more generalizable structure
+- Look at some simulations running on warren and labyrinth and try to figure out what is different about them. I think the agent might get stuck in some of warren's rooms because of the moving obstacles.
+  - The agent doesn't get stuck because of moving obstacles. Actually, not many of the obstacles move at all. The agent back tracks a lot on warren. I think it's because the obstacles are very densely packed and the doors between squares are very small, so when the agent slips it easily loses track of the narrow passage ways it needs to move forwards. Labyrinth, on the other hand, lets the agent move forward very smoothly. There's comparatively a lot of open space so there's more room for the sensors to malfunction. I hypothesize that the assumption "belief_matches_world" is more important on warren than on other maps.
