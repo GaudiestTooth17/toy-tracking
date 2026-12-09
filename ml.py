@@ -10,10 +10,8 @@ import inspect
 import itertools as it
 import os
 import sys
-sys.modules['triton'] = None  # Hide Triton from PyTorch so I don't see a bunch of warnings and can keep using freethreading
 import threading
 
-from joblib import Parallel, delayed
 from scipy.special import expit
 from sklearn.decomposition import PCA
 from sklearn.linear_model import LogisticRegression, SGDClassifier, RidgeClassifierCV
@@ -30,10 +28,12 @@ if __name__ == '__main__':  # only go into non interactive mode if this script w
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+sys.modules['triton'] = None  # Hide Triton from PyTorch so I don't see a bunch of warnings and can keep using freethreading
 import torch
 
-from toy_tracking.dataset import load_dataset, read_tick_csv, tick_log_header
 from toy_tracking.agent import AgentStatus
+from toy_tracking.assumptions import default_tracker
+from toy_tracking.dataset import load_dataset, read_tick_csv, tick_log_header
 
 AUTOENCODERS = {}
 #: Trained autoencoders saved by load_or_train_autoencoder, so a later run
@@ -65,7 +65,21 @@ COLORS = {
     'warren': 'red',
     'big': 'blue',
 }
-# RNG = np.random.default_rng(42)
+METADATA_COLS = {'run', 'tick', 'agent'}
+DUMMY_TRACKER = default_tracker()
+TRACKER_SUBSET = {'all': list(METADATA_COLS) +
+                         [f'assumption.{x.name}' for x in DUMMY_TRACKER.assumptions] +
+                         [f'progress.{x.name}' for x in DUMMY_TRACKER.progress_checkers]}
+TRACKER_SUBSET.update({'assumption': [x for x in TRACKER_SUBSET['all']
+                                      if x.startswith('assumption') or x in METADATA_COLS],
+                       'progress': [x for x in TRACKER_SUBSET['all']
+                                    if x.startswith('progress') or x in METADATA_COLS]})
+TRACKER_SUBSET.update({'exploration': [x for x in TRACKER_SUBSET['progress']
+                                       if 'exploration' in x or x in METADATA_COLS],
+                       'closing-in': [x for x in TRACKER_SUBSET['progress']
+                                      if 'Closing In' in x or x in METADATA_COLS],
+                       'hitting-time': [x for x in TRACKER_SUBSET['progress']
+                                        if 'Hitting Time' in x or x in METADATA_COLS]})
 
 
 def load_tick_runs(
@@ -187,13 +201,11 @@ def name_autoencoder_file(training_map: str, tick_range: tuple[int, int], file_e
 
 def load_data_from_disk(tick_range: tuple[int, int],
                         process_time_series: None | Callable[[dict[str, int], np.ndarray], np.ndarray],
-                        which: str, for_testing: bool,
-                        use_autoencoder: bool, training_map: str):
+                        which: str, for_testing: bool, use_autoencoder: bool, training_map: str,
+                        cols: Sequence[str]):
     dataset = TESTING_DATASETS if for_testing else TRAINING_DATASETS
-    run_hdr, run_data = load_run_summaries(
-        dataset[which][0], ['run', 'status']
-    )
-    tick_hdr, tick_data = load_tick_runs(dataset[which][1])
+    run_hdr, run_data = load_run_summaries(dataset[which][0], ['run', 'status'])
+    tick_hdr, tick_data = load_tick_runs(dataset[which][1], cols)
     relevant_rows = tick_data[(tick_data[:, tick_hdr['tick']] >= tick_range[0]) &
                               (tick_data[:, tick_hdr['tick']] < tick_range[1])]
     runs_to_keep = run_data[
@@ -455,25 +467,26 @@ def main():
     }
 
     # autoencoder evaluation
-    def get_stats_cols(rows, hdr):
-        statistics_cols = ~np.isin(np.arange(len(hdr)), [hdr['run'], hdr['tick'], hdr['agent']])
-        return rows[:, statistics_cols]
-
-    ae_datasets = {
-        name: get_stats_cols(*load_data_from_disk((50, 100),
-                                                  None,
-                                                  name, False, False, ''))
-        for name in TRAINING_DATASETS
-    }
-    for name, dataset in ae_datasets.items():
-        train_autoencoder(AE(dataset.shape[1]), dataset,
-                          [(nm, xs) for nm, xs in ae_datasets.items() if nm != name],
-                          seed=67,
-                          name=name)
-    exit()
+    # def get_stats_cols(rows, hdr):
+    #     statistics_cols = ~np.isin(np.arange(len(hdr)), [hdr['run'], hdr['tick'], hdr['agent']])
+    #     return rows[:, statistics_cols]
+    #
+    # ae_datasets = {
+    #     name: get_stats_cols(*load_data_from_disk((50, 100),
+    #                                               None,
+    #                                               name, False, False, ''))
+    #     for name in TRAINING_DATASETS
+    # }
+    # for name, dataset in ae_datasets.items():
+    #     train_autoencoder(AE(dataset.shape[1]), dataset,
+    #                       [(nm, xs) for nm, xs in ae_datasets.items() if nm != name],
+    #                       seed=67,
+    #                       name=name)
+    # exit()
 
     parser = argparse.ArgumentParser()
     parser.add_argument('--preprocess', type=str, choices=list(preprocessors), required=True)
+    parser.add_argument('--cols', type=str, choices=list(TRACKER_SUBSET), default='all')
     parser.add_argument('--autoencode', default=False, action='store_true')
     args = parser.parse_args()
 
@@ -508,7 +521,7 @@ def main():
             k = tick_bound, name, for_testing, training_map if args.autoencode else None
             if k not in dataset_cache:
                 dataset = load_data_from_disk(tick_bound, process_time_series, name, for_testing,
-                                              args.autoencode, training_map)
+                                              args.autoencode, training_map, TRACKER_SUBSET[args.cols])
                 dataset_cache[k] = dataset
             return dataset_cache[k]
 
@@ -605,13 +618,14 @@ def main():
             testing_mistake_rate_ax.legend()
             testing_mistake_rate_ax.set_title('False Positive/Negative Rates on Testing Set')
             testing_ax.set_title('Tests on the same maps with a different seed')
-            fig.suptitle(f'Training Set "{training}"')
+            fig.suptitle(f'Training Set "{training}" with preprocessor {args.preprocess}' + (' (pre-autoencoded)' if args.autoencode else ''))
             plt.savefig(f'training-on-{training}.png', dpi=600)
             plt.close(fig)
         return save_plots
 
     with ThreadPoolExecutor(max_workers=4) as ex:
         save_plot_functions = list(ex.map(do_analysis, all_datasets))
+    # save_plot_functions = list(map(do_analysis, all_datasets))
     for func in save_plot_functions:
         func()
 
